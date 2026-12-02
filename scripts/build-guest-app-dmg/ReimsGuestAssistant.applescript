@@ -46,6 +46,12 @@ end reopen
 on showMainWindow()
     if mainWindow is missing value then
         set resourcesPath to (POSIX path of (path to me)) & "Contents/Resources/ReimsScripts/"
+        set cocoa to current application
+        set iconPath to cocoa's NSBundle's mainBundle()'s pathForResource:"USBPassthrough" ofType:"icns"
+        if iconPath is not missing value then
+            set appIcon to cocoa's NSImage's alloc()'s initWithContentsOfFile:iconPath
+            if appIcon is not missing value then cocoa's NSApp's setApplicationIconImage:appIcon
+        end if
         my createWindow()
         my checkConnection:me
         my startUpdateCheck()
