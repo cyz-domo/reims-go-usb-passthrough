@@ -29,7 +29,7 @@ property activeLog : missing value
 property activeAction : ""
 property resourcesPath : ""
 property bundleVersion : missing value
-property authorHomepage : "https://github.com/mango6i"
+property authorHomepage : "https://github.com/mango6i/reims-go-usb-passthrough"
 property updateStatus : missing value
 property updateButton : missing value
 property updateTask : missing value

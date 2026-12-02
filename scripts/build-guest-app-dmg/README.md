@@ -1,6 +1,6 @@
 # USB直通助手
 
-在 macOS 虚拟机中打开 `Reims-USB-Passthrough-Assistant-1.6.dmg`，将「USB直通助手」拖到「应用程序」。窗口底部的蓝色「作者主页」打开 GitHub。点击「检查更新」会查找新版 Release，将验过 SHA-256 的 DMG 保存到虚拟机桌面。
+在 macOS 虚拟机中打开 `Reims-USB-Passthrough-Assistant-1.6.dmg`，将「USB直通助手」拖到「应用程序」。点击「检查更新」会查找新版 Release，将通过 SHA-256 校验的 DMG 保存到虚拟机桌面。
 
 初次安装 Guest Tools 前，先用 Reims-Go 为这台虚拟机挂载 `REIMSTOOLS`。应用使用该虚拟机的连接配置，DMG 内只包含通用文件。物理 USB 由 Windows 宿主和 Reims 运行时接管。应用读取 macOS 已枚举的设备。
 

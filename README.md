@@ -10,7 +10,7 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 | `Reims-USB-Passthrough-Assistant-1.6.dmg` | 在 macOS 虚拟机中安装 USB直通助手 |
 | `SHA256SUMS.txt` | 校验下载包 |
 
-[GitHub Releases](https://github.com/mango6i/reims-go-usb-passthrough/releases) · [作者主页 @mango6i](https://github.com/mango6i)
+[下载 v1.6](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/v1.6)
 
 ## 1. 在 Windows 准备 USB 直通
 

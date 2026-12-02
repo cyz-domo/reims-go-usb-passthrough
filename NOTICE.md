@@ -8,6 +8,4 @@
 - [usbipd-win](https://github.com/dorssel/usbipd-win) 提供 Windows 导出端。导出端补丁基于 `26ee9494d1d356e5f602dc4f0ddcbbcf7b1463b8`，参考上游 [#1548](https://github.com/dorssel/usbipd-win/pull/1548)。
 - [libusb-win32 1.4.0.2](https://github.com/mcuee/libusb-win32/releases/tag/release_1.4.0.2) 提供独立下载的已签名 Windows 过滤器。
 
-发布 ZIP 和 DMG 包含本项目插件与客体助手。QEMU 运行时、Windows 原厂驱动和 macOS/iOS 安装映像按各自上游分发。项目维护主页为 [mango6i](https://github.com/mango6i)。
-
-macOS 应用图标取自维护者为本项目指定的 [GitHub 头像](https://avatars.githubusercontent.com/u/38930215?v=4)。
+发布 ZIP 和 DMG 包含本项目插件与客体助手。QEMU 运行时、Windows 原厂驱动和 macOS/iOS 安装映像按各自上游分发。

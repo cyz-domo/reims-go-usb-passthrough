@@ -20,7 +20,7 @@ import (
 const (
 	pluginID       = "reimscommunity.usb-passthrough"
 	macOSDriver    = "builtin.driver.reims-macos"
-	authorHomepage = "https://github.com/mango6i"
+	authorHomepage = "https://github.com/mango6i/reims-go-usb-passthrough"
 )
 
 var vmNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
