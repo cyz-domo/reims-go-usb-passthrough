@@ -2,6 +2,8 @@
 
 Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。在现有 Reims macOS 虚拟机中连接或释放 iPhone，查看 USB 设备、型号和 iOS 版本。
 
+创建虚拟机和安装 macOS 的步骤见 [Reims-Go 原项目](https://github.com/Nwflower/Reims-Go)。
+
 ## 下载
 
 | 文件 | 用途 |
