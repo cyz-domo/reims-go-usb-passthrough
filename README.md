@@ -22,10 +22,11 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 
 ## 2. 在虚拟机连接、释放和检查更新
 
-1. 在 macOS 中打开 DMG，将「USB直通助手」拖到「应用程序」。若还没有 ReimsShare，先在 Reims-Go 启用该虚拟机的 Guest Tools 和共享目录，再点助手里的「安装或修复工具」。
+1. 在 macOS 中打开 DMG，将「USB直通助手」拖到「应用程序」。首次使用剪贴板互通、共享目录或防休眠时，先在 Reims-Go 为该虚拟机启用 Guest Tools 和共享目录，再点助手里的「安装或修复 Guest Tools」。
 2. 把一台 iPhone 用数据线接到 Windows 主机并解锁。当助手提示可连接时，点击「连接 iPhone」。出现信任提示时，在手机上确认。普通模式的手机会出现在「已连接的 USB 设备」，名称和系统版本需要 macOS 或 Xcode 能读取的配对信息。
 3. 用完点击「释放 iPhone」，等设备从列表消失。Windows 随后可接管它。
-4. 打开助手时会检查一次更新，也可点击右下角「检查更新」。新版 DMG 经文件大小与 SHA-256 校验后保存到 macOS 虚拟机的桌面。打开下载的 DMG 即可更新应用。
+4. 打开助手时会检查一次更新，也可点击右下角「检查更新」。下载中断会自动重试。新版 DMG 经文件大小与 SHA-256 校验后保存到 macOS 虚拟机的桌面。首次保存时，macOS 可能会请求桌面访问权限。打开下载的 DMG 即可更新应用。
+5. 勾选右上角的「登录时自动启动」，下次登录虚拟机的 macOS 时会打开助手。取消勾选可关闭。
 
 ![带箭头的虚拟机连接和检查更新示意图](docs/images/assistant-controls.svg)
 
@@ -40,6 +41,10 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 Windows 上的 Reims/WHPX 和带 QBridge 的运行时已实测一台普通模式 iPhone X（iOS 16.6）接入、释放、重新接入。macOS 访达可读设备，Xcode 26.5 通过 USB 报告设备可用。完整 IPSW 恢复、Recovery/DFU 自动重连及签名安装和 LLDB 调试待实机验收。
 
 若 Windows 插件面板报告本地 `127.0.0.1:3240` 尚未监听，等待虚拟机内的助手准备好，再点「连接 iPhone」。按需导出模式只在接入手机时打开该端口。若一直显示「直通控制器尚未就绪」，查看[排查步骤](docs/build.md#直通控制器尚未就绪)。
+
+## iPhone 镜像
+
+当前版本暂不支持 Apple 原生 iPhone 镜像。Apple 要求两端开启 Wi-Fi 和蓝牙、使用同一个启用了双重认证的 Apple 账户，并满足设备要求。[Apple 支持](https://support.apple.com/zh-cn/120421)
 
 ## 源码与许可
 

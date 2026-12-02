@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 use framework "Foundation"
 use framework "AppKit"
+use framework "ServiceManagement"
 use scripting additions
 
 property mainWindow : missing value
@@ -29,6 +30,7 @@ property activeLog : missing value
 property activeAction : ""
 property resourcesPath : ""
 property bundleVersion : missing value
+property loginItemButton : missing value
 property authorHomepage : "https://github.com/mango6i/reims-go-usb-passthrough"
 property updateStatus : missing value
 property updateButton : missing value
@@ -47,7 +49,7 @@ on showMainWindow()
     if mainWindow is missing value then
         set resourcesPath to (POSIX path of (path to me)) & "Contents/Resources/ReimsScripts/"
         set cocoa to current application
-        set iconPath to cocoa's NSBundle's mainBundle()'s pathForResource:"USBPassthrough" ofType:"icns"
+        set iconPath to cocoa's NSBundle's mainBundle()'s pathForResource:"applet" ofType:"icns"
         if iconPath is not missing value then
             set appIcon to cocoa's NSImage's alloc()'s initWithContentsOfFile:iconPath
             if appIcon is not missing value then cocoa's NSApp's setApplicationIconImage:appIcon
@@ -56,6 +58,7 @@ on showMainWindow()
         my checkConnection:me
         my startUpdateCheck()
     end if
+    my refreshLoginItem()
     mainWindow's makeKeyAndOrderFront:me
     current application's NSApp's activateIgnoringOtherApps:true
     my startUsbCheck()
@@ -77,6 +80,10 @@ on createWindow()
     if bundleVersion is not missing value then
         bodyView's addSubview:(my labelAt("v" & (bundleVersion as text), 155, 451, 215, 22, 13, false))
     end if
+    set loginItemButton to cocoa's NSButton's checkboxWithTitle:"登录时自动启动" target:me action:"toggleLoginItem:"
+    loginItemButton's setFrame:(cocoa's NSMakeRect(496, 447, 127, 28))
+    loginItemButton's setToolTip:"登录虚拟机的 macOS 后自动打开 USB 直通助手。"
+    bodyView's addSubview:loginItemButton
     bodyView's addSubview:(my labelAt("检查 USB 和网络，管理剪贴板与共享目录。", 27, 420, 594, 21, 13, false))
     set usbLabel to my labelAt("正在检查 USB…", 27, 396, 341, 19, 13, true)
     bodyView's addSubview:usbLabel
@@ -88,32 +95,32 @@ on createWindow()
     bodyView's addSubview:releasePhoneButton
     releasePhoneButton's setEnabled:false
 
-    set checkButton to my buttonAt("检查 USB 与网络", 24, 328, 146, "checkConnection:")
-    set repairButton to my buttonAt("安装或修复工具", 175, 328, 146, "repairTools:")
-    set shareButton to my buttonAt("打开共享目录", 326, 328, 146, "openShare:")
-    set phoneButton to my buttonAt("查看有线画面", 477, 328, 146, "openPhoneView:")
-    set controls to {checkButton, repairButton, shareButton, phoneButton}
+    set checkButton to my buttonAt("检查 USB 与网络", 24, 328, 197, "checkConnection:")
+    set repairButton to my buttonAt("安装或修复 Guest Tools", 225, 328, 197, "repairTools:")
+    set shareButton to my buttonAt("打开共享目录", 426, 328, 197, "openShare:")
+    set controls to {checkButton, repairButton, shareButton}
     repeat with actionButton in controls
         bodyView's addSubview:(contents of actionButton)
     end repeat
     checkButton's setKeyEquivalent:(character id 13)
+    bodyView's addSubview:(my labelAt("Guest Tools 提供剪贴板互通、共享目录和防休眠。首次使用或功能失效时可安装或修复。", 27, 306, 594, 19, 12, false))
 
-    set deviceListLabel to my labelAt("已连接的 USB 设备", 27, 293, 596, 24, 15, true)
+    set deviceListLabel to my labelAt("已连接的 USB 设备", 27, 276, 596, 24, 15, true)
     bodyView's addSubview:deviceListLabel
-    set deviceListView to my addTextPane(bodyView, 208, 79)
+    set deviceListView to my addTextPane(bodyView, 194, 76)
     deviceListView's setAccessibilityLabel:"已连接的 USB 设备"
     set usbNames to cocoa's NSDictionary's dictionary()
     my showUsbDevices()
 
-    set statusLabel to my labelAt("设备检查", 27, 171, 566, 24, 15, true)
+    set statusLabel to my labelAt("设备检查", 27, 159, 566, 24, 15, true)
     bodyView's addSubview:statusLabel
-    set progressView to cocoa's NSProgressIndicator's alloc()'s initWithFrame:(cocoa's NSMakeRect(601, 176, 16, 16))
+    set progressView to cocoa's NSProgressIndicator's alloc()'s initWithFrame:(cocoa's NSMakeRect(601, 164, 16, 16))
     progressView's setStyle:(cocoa's NSProgressIndicatorStyleSpinning)
     progressView's setControlSize:(cocoa's NSControlSizeSmall)
     progressView's setDisplayedWhenStopped:false
     bodyView's addSubview:progressView
 
-    set detailsView to my addTextPane(bodyView, 25, 135)
+    set detailsView to my addTextPane(bodyView, 25, 123)
 
     set authorButton to cocoa's NSButton's buttonWithTitle:"作者主页" target:me action:"openAuthor:"
     set authorStyle to cocoa's NSDictionary's dictionaryWithObjects:{cocoa's NSColor's linkColor(), 1} forKeys:{cocoa's NSForegroundColorAttributeName, cocoa's NSUnderlineStyleAttributeName}
@@ -128,6 +135,41 @@ on createWindow()
     set updateButton to my buttonAt("检查更新", 501, 10, 122, "checkForUpdates:")
     rootView's addSubview:updateButton
 end createWindow
+
+on refreshLoginItem()
+    set cocoa to current application
+    set loginServiceObject to cocoa's SMAppService's mainAppService()
+    set serviceStatus to loginServiceObject's status() as integer
+    if serviceStatus = (cocoa's SMAppServiceStatusEnabled as integer) then
+        loginItemButton's setState:(cocoa's NSControlStateValueOn)
+    else
+        loginItemButton's setState:(cocoa's NSControlStateValueOff)
+    end if
+    return serviceStatus
+end refreshLoginItem
+
+on toggleLoginItem:sender
+    set cocoa to current application
+    set startAtLogin to ((sender's state() as integer) = (cocoa's NSControlStateValueOn as integer))
+    set loginServiceObject to cocoa's SMAppService's mainAppService()
+    if startAtLogin then
+        loginServiceObject's registerAndReturnError:(missing value)
+    else
+        loginServiceObject's unregisterAndReturnError:(missing value)
+    end if
+    set serviceStatus to my refreshLoginItem()
+    if serviceStatus = (cocoa's SMAppServiceStatusRequiresApproval as integer) then
+        my showResult("登录启动需要确认", "请在「系统设置 → 通用 → 登录项与扩展」确认 USB 直通助手。")
+    else if ((serviceStatus = (cocoa's SMAppServiceStatusEnabled as integer)) is startAtLogin) then
+        if startAtLogin then
+            my showResult("登录启动已启用", "下次登录虚拟机的 macOS 时会自动打开 USB 直通助手。")
+        else
+            my showResult("登录启动已关闭", "可在需要时从「应用程序」手动打开助手。")
+        end if
+    else
+        my showResult("登录启动设置未生效", "请将助手安装到「应用程序」，重新打开后再试。")
+    end if
+end toggleLoginItem:
 
 on openAuthor:sender
     set cocoa to current application
@@ -463,23 +505,9 @@ on openShare:sender
         do shell script "/usr/bin/open \"$HOME/Desktop/ReimsShare\""
         my showResult("已打开共享目录", "可以在访达中读写 ReimsShare。")
     on error
-        my showResult("共享目录暂不可用", "请先点击「安装或修复工具」，然后重试。")
+        my showResult("共享目录暂不可用", "请先点击「安装或修复 Guest Tools」，然后重试。")
     end try
 end openShare:
-
-on openPhoneView:sender
-    try
-        set phoneResult to do shell script "/bin/sh " & quoted form of (resourcesPath & "diagnose.sh") & " iphone"
-        if phoneResult is not "yes" then
-            my showResult("macOS 尚未检测到 USB iPhone", "请先通过 Reims-Go 接入设备，再检查 USB。")
-            return
-        end if
-        do shell script "/usr/bin/open -a 'QuickTime Player'"
-        my showResult("已打开 QuickTime Player", "选择「文件 → 新建影片录制」，再从录制按钮旁的菜单选择 iPhone。")
-    on error errText
-        my showResult("无法打开有线画面", errText)
-    end try
-end openPhoneView:
 
 on startTask(actionText, commandText)
     if activeTask is not missing value then return

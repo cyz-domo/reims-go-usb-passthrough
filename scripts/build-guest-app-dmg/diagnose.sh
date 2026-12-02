@@ -117,5 +117,5 @@ else
     printf '剪贴板和共享目录后台服务尚未加载。\n'
 fi
 
-printf '\nApple 原生 iPhone 镜像要求 iOS 18 或更新版本，以及支持该功能的 Mac 和 Wi-Fi、蓝牙。\n'
+printf '\n当前版本暂不支持 Apple 原生 iPhone 镜像。\n'
 

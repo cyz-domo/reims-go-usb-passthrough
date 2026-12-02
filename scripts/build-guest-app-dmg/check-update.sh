@@ -16,6 +16,25 @@ fetch() {
         --proto '=https' --proto-redir '=https' --connect-timeout 8 "$@"
 }
 
+download_asset() {
+    for attempt in 1 2 3; do
+        if fetch --max-time 1800 --speed-limit 16 --speed-time 90 \
+            --max-filesize "$3" --continue-at - --output "$1" "$2"; then
+            return 0
+        else
+            curl_status=$?
+        fi
+        # Retry a full download if the server rejects resuming. Local write
+        # errors and files above the size limit cannot be fixed by retrying.
+        case "$curl_status" in
+            23|63) return "$curl_status" ;;
+            33|36) /bin/rm -f "$1" ;;
+        esac
+        if [ "$attempt" -lt 3 ]; then /bin/sleep 2; fi
+    done
+    return "$curl_status"
+}
+
 # Resolve strictly versioned, published assistant assets from this GitHub
 # repository. The panel never uses a URL as a shell command or install action.
 release_plan() {
@@ -102,8 +121,8 @@ trap '/bin/rm -f "$stage/assistant.dmg"; /bin/rmdir "$stage"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-fetch --max-time 180 --max-filesize "$size" -o "$stage/assistant.dmg" \
-    "https://github.com/$repository/releases/download/v$version/$filename" 2>/dev/null ||
+download_asset "$stage/assistant.dmg" \
+    "https://github.com/$repository/releases/download/v$version/$filename" "$size" 2>/dev/null ||
     fail '从 GitHub 下载更新失败。'
 valid_file "$stage/assistant.dmg" || fail '更新包 SHA-256 或文件大小校验失败。'
 

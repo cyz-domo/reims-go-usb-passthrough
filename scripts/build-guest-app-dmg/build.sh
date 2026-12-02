@@ -37,18 +37,28 @@ ln -s /Applications "$image/Applications"
 
 iconset="$stage/USBPassthrough.iconset"
 avatar="$app_src/assets/author-avatar.png"
+icon="$stage/USBPassthrough.png"
+/usr/bin/osascript -l JavaScript "$app_src/render-app-icon.js" "$avatar" "$icon"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
     retina=$((size * 2))
-    /usr/bin/sips -s format png -z "$size" "$size" "$avatar" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    /usr/bin/sips -s format png -z "$retina" "$retina" "$avatar" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+    /usr/bin/sips -s format png -z "$size" "$size" "$icon" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    /usr/bin/sips -s format png -z "$retina" "$retina" "$icon" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
-/usr/bin/iconutil -c icns "$iconset" -o "$app/Contents/Resources/USBPassthrough.icns"
+# Replace the script applet's default resource so Launch Services can use the
+# custom icon before the app has run, including for a pinned Dock shortcut.
+/usr/bin/iconutil -c icns "$iconset" -o "$stage/applet.icns"
+cp "$stage/applet.icns" "$app/Contents/Resources/applet.icns"
 
 /usr/bin/plutil -replace CFBundleIdentifier -string org.reimsgo.guest-assistant "$app/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleName -string 'USB直通助手' "$app/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleDisplayName -string 'USB直通助手' "$app/Contents/Info.plist"
-/usr/bin/plutil -replace CFBundleIconFile -string USBPassthrough.icns "$app/Contents/Info.plist"
+# The applet template can name a default asset catalog icon on recent macOS.
+# Remove that key so Finder and Dock use the bundled ICNS file at all times.
+if /usr/bin/plutil -extract CFBundleIconName raw "$app/Contents/Info.plist" >/dev/null 2>&1; then
+    /usr/bin/plutil -remove CFBundleIconName "$app/Contents/Info.plist"
+fi
+/usr/bin/plutil -replace CFBundleIconFile -string applet.icns "$app/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleShortVersionString -string 1.6 "$app/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleVersion -string 7 "$app/Contents/Info.plist"
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
