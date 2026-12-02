@@ -1,0 +1,2169 @@
+diff --git a/UnitTests/DeviceFile_Tests.cs b/UnitTests/DeviceFile_Tests.cs
+index 6ee7ca650c2035b051dabf39b16388d220846244..83730fb9a1577fedb598f8ff4d60a8f02ceeb67b 100644
+--- a/UnitTests/DeviceFile_Tests.cs
++++ b/UnitTests/DeviceFile_Tests.cs
+@@ -3,8 +3,11 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+ using System.ComponentModel;
++using System.IO.Pipes;
+ using System.Net;
++using Microsoft.Win32.SafeHandles;
+ using Windows.Win32;
++using Windows.Win32.Storage.FileSystem;
+ using Windows.Win32.System.Ioctl;
+ 
+ namespace UnitTests;
+@@ -122,4 +125,52 @@ sealed class DeviceFile_Tests
+                 .Wait(TestContext.CancellationToken);
+         });
+     }
++
++    [TestMethod]
++    public async Task OverlappedIo_CancelOneOfTwoPendingRequests()
++    {
++        var pipeName = $"usbipd-cancel-{Guid.NewGuid():N}";
++        using var pipeHandle = TestPInvoke.CreateNamedPipe($@"\\.\pipe\{pipeName}",
++            FILE_FLAGS_AND_ATTRIBUTES.PIPE_ACCESS_DUPLEX | FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OVERLAPPED,
++            0, 1, 4096, 4096, 0, null);
++        using var deviceFile = new DeviceFile(pipeHandle);
++        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
++        await client.ConnectAsync(5000, TestContext.CancellationToken);
++        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
++        deadline.CancelAfter(TimeSpan.FromSeconds(5));
++        using var canceled = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
++        var firstBuffer = new byte[1];
++        var secondBuffer = new byte[1];
++#pragma warning disable CA2025 // The finally block joins both reads before disposing their handles.
++        var first = ReadAsync(deviceFile, pipeHandle, firstBuffer, canceled.Token);
++        Task<uint>? second = null;
++        try
++        {
++            second = ReadAsync(deviceFile, pipeHandle, secondBuffer, deadline.Token);
++#pragma warning restore CA2025
++            Assert.IsFalse(first.IsCompleted);
++            Assert.IsFalse(second.IsCompleted);
++
++            await canceled.CancelAsync();
++            await Assert.ThrowsAsync<OperationCanceledException>(() => first);
++            Assert.IsFalse(second.IsCompleted);
++
++            await client.WriteAsync(new byte[] { 0x5a }, deadline.Token);
++            Assert.AreEqual(1u, await second);
++            Assert.AreEqual(0x5a, secondBuffer[0]);
++            Assert.AreEqual(0, firstBuffer[0]);
++        }
++        finally
++        {
++            await deadline.CancelAsync();
++            await Task.WhenAll(first, second ?? Task.CompletedTask).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
++        }
++    }
++
++    static unsafe Task<uint> ReadAsync(DeviceFile deviceFile, SafeFileHandle pipeHandle, byte[] buffer, CancellationToken cancellationToken)
++    {
++        return deviceFile.StartOverlappedIo(
++            (NativeOverlapped* pointer, out uint bytes) => TestPInvoke.ReadFile(pipeHandle, buffer, out bytes, ref *pointer),
++            null, buffer, true, cancellationToken);
++    }
+ }
+diff --git a/UnitTests/LibUsbWin32_Tests.cs b/UnitTests/LibUsbWin32_Tests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..72d7bd708d017bfc5f1068690d7c00f6ba688ea5
+--- /dev/null
++++ b/UnitTests/LibUsbWin32_Tests.cs
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++using System.Buffers.Binary;
++using System.Net;
++using Windows.Win32.Devices.Usb;
++
++namespace UnitTests;
++
++[TestClass]
++sealed class LibUsbWin32_Tests
++{
++    public TestContext TestContext { get; set; }
++
++    static USB_DEFAULT_PIPE_SETUP_PACKET ParseSetup(string setup)
++        => Tools.BytesToStruct<USB_DEFAULT_PIPE_SETUP_PACKET>(Convert.FromHexString(setup));
++
++    [TestMethod]
++    [DataRow("0009050000000000", 0x222004u, 5u, 0u)]
++    [DataRow("010b010004000000", 0x22200cu, 4u, 1u)]
++    [DataRow("0201000083000000", 0x222038u, 0x83u, 0u)]
++    [DataRow("2303040001000000", 0x222040u, 0u, 0u)]
++    public async Task StateChangeUsesTheNativeDriver(string setup, uint expected, uint first, uint second)
++    {
++        var token = TestContext.CancellationToken;
++        var backend = new LibUsbWin32((code, request, output, cancellationToken) =>
++        {
++            Assert.AreEqual(expected, code);
++            Assert.AreEqual(24, request.Length);
++            Assert.AreEqual(first, BinaryPrimitives.ReadUInt32LittleEndian(request.AsSpan(4)));
++            Assert.AreEqual(second, BinaryPrimitives.ReadUInt32LittleEndian(request.AsSpan(8)));
++            Assert.IsNull(output);
++            Assert.AreEqual(token, cancellationToken);
++            return Task.FromResult(0u);
++        });
++        var packet = ParseSetup(setup);
++        Assert.IsTrue(LibUsbWin32.ChangesDeviceState(packet));
++        Assert.AreEqual(0u, await backend.ControlAsync(packet, false, [], token));
++    }
++
++    [TestMethod]
++    [DataRow("8006040200008b00", true, 139, 0x22242eu)]
++    [DataRow("4123010001000300", false, 3, 0x222429u)]
++    [DataRow("4123010001000000", false, 0, 0x222429u)]
++    public async Task GenericControlPreservesTheSetupPacketAndExactLength(string setup, bool inbound, int length, uint control)
++    {
++        var packet = ParseSetup(setup);
++        var bytes = new byte[length];
++        var backend = new LibUsbWin32((code, request, output, _) =>
++        {
++            Assert.AreEqual(control, code);
++            CollectionAssert.AreEqual(Convert.FromHexString(setup), request[4..12]);
++            Assert.AreSame(bytes, output);
++            return Task.FromResult((uint)length);
++        });
++        Assert.AreEqual((uint)length, await backend.ControlAsync(packet, inbound, bytes, TestContext.CancellationToken));
++    }
++
++    [TestMethod]
++    [DataRow((byte)0x02, 0, 0u, 0x222029u)]
++    [DataRow((byte)0x83, 2143, 1u, 0x22202eu)]
++    public async Task BulkReadsAndStandaloneZeroLengthWritesUseTheirNativeIoctls(byte endpoint, int length, uint flags, uint expected)
++    {
++        var bytes = new byte[length];
++        var backend = new LibUsbWin32((code, request, output, _) =>
++        {
++            Assert.AreEqual(expected, code);
++            Assert.AreEqual((uint)endpoint, BinaryPrimitives.ReadUInt32LittleEndian(request.AsSpan(4)));
++            Assert.AreEqual(flags, BinaryPrimitives.ReadUInt32LittleEndian(request.AsSpan(16)));
++            Assert.AreSame(bytes, output);
++            return Task.FromResult((uint)length);
++        });
++        Assert.AreEqual((uint)length, await backend.TransferAsync(endpoint, flags, bytes, TestContext.CancellationToken));
++    }
++
++    [TestMethod]
++    public void MalformedSetupAndUnsupportedZlpModesDoNotIssueIoctls()
++    {
++        var backend = new LibUsbWin32((_, _, _, _) => throw new AssertFailedException("An IOCTL was issued."));
++        var token = TestContext.CancellationToken;
++        Assert.ThrowsExactly<ProtocolViolationException>(() => backend.ControlAsync(ParseSetup("8006040200008b00"), true, new byte[9], token));
++        Assert.ThrowsExactly<NotSupportedException>(() => backend.TransferAsync(0x82, 0, [], token));
++        Assert.ThrowsExactly<NotSupportedException>(() => backend.TransferAsync(0x02, 0x40, new byte[512], token));
++    }
++}
+diff --git a/UnitTests/NativeMethods.txt b/UnitTests/NativeMethods.txt
+index f4b2a9987226b2d32034b0a8a050eae7a10cf85e..18a4f8fbd46cc1856acd0afd316d8e1dcbb9a897 100644
+--- a/UnitTests/NativeMethods.txt
++++ b/UnitTests/NativeMethods.txt
+@@ -2,8 +2,10 @@
+ //
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
++CreateNamedPipe
+ FILE_ALLOCATED_RANGE_BUFFER
+ FSCTL_QUERY_ALLOCATED_RANGES
++ReadFile
+ 
+ GUID_DEVCLASS_SYSTEM
+ 
+diff --git a/UnitTests/ReimsPortCapture_Tests.cs b/UnitTests/ReimsPortCapture_Tests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..db20ebd70e6483bb2c6e1d3b183b237a88a85079
+--- /dev/null
++++ b/UnitTests/ReimsPortCapture_Tests.cs
+@@ -0,0 +1,152 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++using Microsoft.Extensions.Configuration;
++using Usbipd.Automation;
++
++namespace UnitTests;
++
++[TestClass]
++sealed class ReimsPortCapture_Tests
++{
++    const string Location = "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(3)#USB(1)";
++
++    static IConfigurationRoot Configuration(string? path, string ids = "05ac:12a8,05ac:1281,05ac:1227",
++        bool descriptorOnly = false, string? maximum = null, string? owner = null, string? backend = null)
++        => new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
++        {
++            ["usbipd:ReimsPort"] = "1-9",
++            ["usbipd:ReimsLocationPath"] = path,
++            ["usbipd:ReimsDeviceIds"] = ids,
++            ["usbipd:ReimsDescriptorOnly"] = descriptorOnly ? "true" : "false",
++            ["usbipd:ReimsMaxConfigurations"] = maximum,
++            ["usbipd:ReimsOwnerPid"] = owner,
++            ["usbipd:ReimsBackend"] = backend,
++        }).Build();
++
++    [TestMethod]
++    public void CaptureRequiresExplicitLocalConfiguration()
++    {
++        Assert.IsNull(ReimsPortCapture.FromConfiguration(new ConfigurationBuilder().Build(), true));
++        Assert.ThrowsExactly<ArgumentException>(() => ReimsPortCapture.FromConfiguration(Configuration(Location), false));
++        Assert.ThrowsExactly<ArgumentException>(() => ReimsPortCapture.FromConfiguration(Configuration(null), true));
++        Assert.ThrowsExactly<ArgumentException>(() => ReimsPortCapture.FromConfiguration(Configuration(Location, "05ac:*"), true));
++    }
++
++    [TestMethod]
++    public void DifferentUSBIdsMustMatchTheSamePhysicalPath()
++    {
++        var capture = ReimsPortCapture.FromConfiguration(Configuration(Location), true);
++        Assert.IsNotNull(capture);
++        Assert.AreEqual(BusId.Parse("1-9"), capture.BusId);
++        Assert.IsTrue(capture.Allows(VidPid.Parse("05ac:12a8"), [Location]));
++        Assert.IsTrue(capture.Allows(VidPid.Parse("05ac:1281"), [Location.ToLowerInvariant()]));
++        Assert.IsTrue(capture.Allows(VidPid.Parse("05ac:1227"), [Location]));
++        Assert.IsFalse(capture.Allows(VidPid.Parse("05ac:1227"), [Location + "0"]));
++        Assert.IsFalse(capture.Allows(VidPid.Parse("05ac:1227"), []));
++        Assert.IsFalse(capture.Allows(VidPid.Parse("05ac:1234"), [Location]));
++        Assert.IsFalse(capture.Allows(VidPid.Parse("1234:1227"), [Location]));
++    }
++
++    [TestMethod]
++    public void ReselectsOnlyOneDeviceAfterBusIdAndProductIdChange()
++    {
++        var capture = ReimsPortCapture.FromConfiguration(Configuration(Location), true);
++        Assert.IsNotNull(capture);
++        var normal = new Device(@"USB\VID_05AC&PID_12A8\NORMAL", "Normal", false, BusId.Parse("1-9"), null, null, null);
++        var recovery = new Device(@"USB\VID_05AC&PID_1281\RECOVERY", "Recovery", false, BusId.Parse("2-3"), null, null, null);
++        var unrelated = new Device(@"USB\VID_05AC&PID_1281\OTHER", "Other", false, BusId.Parse("2-4"), null, null, null);
++        string[] Resolve(string instance) => instance == unrelated.InstanceId ? [Location + "0"] : [Location];
++
++        Assert.AreSame(normal, capture.Select([normal, unrelated], Resolve));
++        Assert.AreSame(recovery, capture.Select([recovery, unrelated], Resolve));
++        Assert.IsNull(capture.Select([normal, recovery], Resolve));
++        Assert.IsNull(capture.Select([unrelated], Resolve));
++        Assert.AreEqual(BusId.Parse("1-9"), capture.BusId);
++    }
++
++    [TestMethod]
++    public void OnlyOneConnectionCanClaimTheSelectedPort()
++    {
++        var capture = ReimsPortCapture.FromConfiguration(Configuration(Location), true);
++        Assert.IsNotNull(capture);
++        Assert.IsTrue(capture.TryAcquire());
++        Assert.IsFalse(capture.TryAcquire());
++        Assert.IsNull(capture.SinceLastDetach);
++
++        capture.RecordDetach();
++        capture.Release();
++        Assert.IsNotNull(capture.SinceLastDetach);
++        Assert.IsTrue(capture.TryAcquire());
++        capture.Release();
++    }
++
++    [TestMethod]
++    public void DescriptorProbeRequiresScopedCaptureAndLimitsLegacyDriverUse()
++    {
++        var unscoped = new ConfigurationBuilder().AddInMemoryCollection(
++            new Dictionary<string, string?> { ["usbipd:ReimsDescriptorOnly"] = "true" }).Build();
++        Assert.ThrowsExactly<ArgumentException>(() => ReimsPortCapture.FromConfiguration(unscoped, true));
++
++        var capture = ReimsPortCapture.FromConfiguration(Configuration(Location, descriptorOnly: true), true);
++        Assert.IsNotNull(capture);
++        Assert.IsTrue(capture.DescriptorOnly);
++        Assert.IsTrue(capture.AllowsDescriptorCount(1));
++        Assert.IsTrue(capture.AllowsDescriptorCount(4));
++        Assert.IsFalse(capture.AllowsDescriptorCount(0));
++        Assert.IsFalse(capture.AllowsDescriptorCount(5));
++        Assert.IsFalse(capture.AllowsDescriptorCount(255));
++
++        var full = ReimsPortCapture.FromConfiguration(Configuration(Location, maximum: "255"), true);
++        Assert.IsNotNull(full);
++        Assert.IsTrue(full.AllowsDescriptorCount(5));
++
++        var defaultCapture = ReimsPortCapture.FromConfiguration(Configuration(Location), true);
++        Assert.IsNotNull(defaultCapture);
++        Assert.IsTrue(defaultCapture.AllowsDescriptorCount(4));
++        Assert.IsFalse(defaultCapture.AllowsDescriptorCount(5));
++    }
++
++    [TestMethod]
++    public void ConfigurationLimitCanGuardOrdinaryTransfers()
++    {
++        var capture = ReimsPortCapture.FromConfiguration(Configuration(Location, maximum: "4", owner: "70000"), true);
++        Assert.IsNotNull(capture);
++        Assert.IsFalse(capture.DescriptorOnly);
++        Assert.AreEqual(70000, capture.OwnerProcessId);
++        Assert.IsTrue(capture.AllowsDescriptorCount(4));
++        Assert.IsFalse(capture.AllowsDescriptorCount(5));
++        Assert.ThrowsExactly<ArgumentException>(
++            () => ReimsPortCapture.FromConfiguration(Configuration(Location, maximum: "0"), true));
++        Assert.ThrowsExactly<ArgumentException>(
++            () => ReimsPortCapture.FromConfiguration(Configuration(Location, owner: "-1"), true));
++    }
++
++    [TestMethod]
++    public void FilterBackendRequiresExplicitLocalScopeAndSupportsADeviceWithFiveConfigurations()
++    {
++        var normal = ReimsPortCapture.FromConfiguration(Configuration(Location, backend: "vboxusb"), true);
++        Assert.IsNotNull(normal);
++        Assert.IsFalse(normal.UsesLibUsbWin32);
++        Assert.IsFalse(normal.AllowsDescriptorCount(5));
++
++        var filtered = ReimsPortCapture.FromConfiguration(Configuration(Location, backend: "libusb-win32"), true);
++        Assert.IsNotNull(filtered);
++        Assert.IsTrue(filtered.UsesLibUsbWin32);
++        Assert.IsTrue(filtered.AllowsDescriptorCount(5));
++        Assert.ThrowsExactly<ArgumentException>(() => ReimsPortCapture.FromConfiguration(Configuration(Location, backend: "libusb-win32"), false));
++        Assert.ThrowsExactly<ArgumentException>(() => ReimsPortCapture.FromConfiguration(Configuration(null, backend: "libusb-win32"), true));
++        Assert.ThrowsExactly<ArgumentException>(() => ReimsPortCapture.FromConfiguration(Configuration(Location, backend: "unknown"), true));
++    }
++
++    [TestMethod]
++    public void DescriptorProbeAllowsStandardReadsAndStallsModeChanges()
++    {
++        Assert.IsTrue(ReimsPortCapture.AllowsDescriptorRead(0x80, 6));
++        Assert.IsTrue(ReimsPortCapture.AllowsDescriptorRead(0x81, 10));
++        Assert.IsTrue(ReimsPortCapture.AllowsDescriptorRead(0x82, 0));
++        Assert.IsFalse(ReimsPortCapture.AllowsDescriptorRead(0x00, 9));
++        Assert.IsFalse(ReimsPortCapture.AllowsDescriptorRead(0x23, 3));
++        Assert.IsFalse(ReimsPortCapture.AllowsDescriptorRead(0xc0, 0x45));
++        Assert.IsFalse(ReimsPortCapture.AllowsDescriptorRead(0x40, 0x40));
++    }
++}
+diff --git a/Usbipd/AttachedClient.cs b/Usbipd/AttachedClient.cs
+index 6f3ecf5b7198cfe160fae3a036632c7879d35867..32de479c3c44662fbdc0907a44da3056e219440b 100644
+--- a/Usbipd/AttachedClient.cs
++++ b/Usbipd/AttachedClient.cs
+@@ -65,10 +65,8 @@ sealed class AttachedClient
+     //    This is all handled by this AttachedClient class. Our reply writer keeps track of pending submits
+     //    and follows either path a or b.
+     //    See: https://docs.kernel.org/usb/usbip_protocol.html
+-    // 2) The URB should be canceled (with a race condition of it already being completed, of course).
+-    //    On Linux, this is handled alongside with (1), but the VBoxUSB driver cannot cancel individual
+-    //    URBs; it can only abort entire endpoints, which cancels all URBs for that endpoint at once.
+-    //    This is very different from Linux; it is handled by the AttachedEndpoint class.
++    // 2) The URB should be canceled unless it is already complete. AttachedEndpoint
++    //    targets the overlapping Windows requests that belong to this sequence.
+ 
+ #pragma warning disable IDE1006 // Naming Styles
+     readonly record struct PendingUnlink(uint unlink_seqnum, uint submit_seqnum);
+@@ -142,7 +140,7 @@ sealed class AttachedClient
+                         if (PendingSubmits.TryGetValue(header.cmd_unlink.seqnum, out var rawEndpoint))
+                         {
+                             var attachedEndpoint = GetAttachedEndpoint(rawEndpoint, cancellationToken);
+-                            await attachedEndpoint.HandleUnlinkAsync();
++                            await attachedEndpoint.CancelIoAsync(header.cmd_unlink.seqnum, cancellationToken);
+                         }
+                         // Note that this is just a dummy reply. The actual reply itself is generated by the unlink handler in the writer task.
+                         // This is necessary, as only the writer is able to resolve the race between SUBMIT completion and UNLINK.
+diff --git a/Usbipd/AttachedEndpoint.cs b/Usbipd/AttachedEndpoint.cs
+index c19f765257b6b118e620e532f77a75022f24c715..0fe11d467d72c805e426bd79b048181f218db5ab 100644
+--- a/Usbipd/AttachedEndpoint.cs
++++ b/Usbipd/AttachedEndpoint.cs
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
++using System.ComponentModel;
+ using System.Net;
+ using System.Net.Sockets;
+ using System.Runtime.CompilerServices;
+@@ -9,6 +10,7 @@ using System.Runtime.InteropServices;
+ using System.Threading.Channels;
+ using Windows.Win32;
+ using Windows.Win32.Devices.Usb;
++using Windows.Win32.Foundation;
+ 
+ using static Usbipd.Interop.Linux;
+ using static Usbipd.Interop.UsbIp;
+@@ -19,6 +21,9 @@ namespace Usbipd;
+ 
+ sealed class AttachedEndpoint
+ {
++    const byte HubPortOutRequest = 0x23;
++    const ushort HubPortResetFeature = 4;
++
+     public AttachedEndpoint(ILogger logger, ClientContext clientContext, PcapNg pcap, byte rawEndpoint, Channel<RequestReply> replyChannel,
+         CancellationToken cancellationToken)
+     {
+@@ -28,11 +33,11 @@ sealed class AttachedEndpoint
+         var tcpClient = clientContext.TcpClient;
+         Stream = tcpClient.GetStream();
+         Device = clientContext.AttachedDevice ?? throw new ArgumentException($"{nameof(ClientContext.AttachedDevice)} is null");
++        DescriptorOnly = clientContext.ReimsCapture?.DescriptorOnly == true;
++        NativeFilter = clientContext.ReimsCapture?.UsesLibUsbWin32 == true ? new LibUsbWin32(Device) : null;
+ 
+         Pcap = pcap;
+-
+         RawEndpoint = rawEndpoint;
+-
+         ReplyChannel = replyChannel;
+ 
+         _ = Task.Run(async () =>
+@@ -55,11 +60,185 @@ sealed class AttachedEndpoint
+     readonly NetworkStream Stream;
+     readonly Channel<RequestReply> ReplyChannel;
+     readonly DeviceFile Device;
+-    long InterlockedSubmits;
+-    long UnlinkHoldoffCount;
++    readonly LibUsbWin32? NativeFilter;
++    readonly bool DescriptorOnly;
++    readonly Lock PendingIoLock = new();
++    readonly Dictionary<uint, CancellationTokenSource> PendingIo = [];
+ 
+     readonly Channel<Task<RequestReply>> EndpointChannel = Channel.CreateUnbounded<Task<RequestReply>>(new() { SingleWriter = true, SingleReader = true });
+ 
++    CancellationToken TrackIo(uint sequence, CancellationToken cancellationToken)
++    {
++        var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
++        lock (PendingIoLock)
++        {
++            if (!PendingIo.TryAdd(sequence, source))
++            {
++                source.Dispose();
++                throw new ProtocolViolationException($"duplicate active transfer {sequence}");
++            }
++        }
++        return source.Token;
++    }
++
++    void UntrackIo(uint sequence)
++    {
++        lock (PendingIoLock)
++        {
++            if (PendingIo.Remove(sequence, out var source))
++            {
++                source.Dispose();
++            }
++        }
++    }
++
++    bool CancelPendingIo(uint sequence)
++    {
++        lock (PendingIoLock)
++        {
++            if (!PendingIo.TryGetValue(sequence, out var source) || source.IsCancellationRequested)
++            {
++                return false;
++            }
++            source.Cancel();
++            return PendingIo.Values.All(source => source.IsCancellationRequested);
++        }
++    }
++
++    public async Task CancelIoAsync(uint sequence, CancellationToken cancellationToken)
++    {
++        // Some driver stacks complete cancellation only when the pipe is
++        // aborted. The reader waits here, and every current request was canceled.
++        if (CancelPendingIo(sequence))
++        {
++            if (NativeFilter is not null)
++            {
++                _ = await NativeFilter.AbortAsync(RawEndpoint, cancellationToken);
++            }
++            else
++            {
++                var endpoint = new UsbSupClearEndpoint() { bEndpoint = RawEndpoint };
++                _ = await Device.IoControlAsync(SUPUSB_IOCTL.USB_ABORT_ENDPOINT, StructToBytes(endpoint), null,
++                    cancellationToken: cancellationToken);
++            }
++        }
++    }
++
++    async Task HandleNativeFilterAsync(LibUsbWin32 filter, UsbIpHeaderBasic basic, UsbIpHeaderCmdSubmit submit,
++        CancellationToken cancellationToken)
++    {
++        if (submit.transfer_buffer_length > 4 * 1024 * 1024)
++        {
++            throw new ProtocolViolationException("The USB/IP transfer exceeds the native Windows transfer limit.");
++        }
++        var inbound = basic.direction == UsbIpDir.USBIP_DIR_IN;
++        var payload = new byte[submit.transfer_buffer_length];
++        if (!inbound)
++        {
++            await Stream.ReadMessageAsync(payload, cancellationToken);
++        }
++
++        if (basic.EndpointType(submit) == UsbSupTransferType.USBSUP_TRANSFER_TYPE_ISOC)
++        {
++            // This filter's IOCTL response has no USB/IP per-packet completion data.
++            var packets = await Stream.ReadUsbIpIsoPacketDescriptorsAsync(submit.number_of_packets, cancellationToken);
++            Pcap.DumpPacketIsoRequest(basic, submit, packets, inbound ? [] : payload);
++            for (var index = 0; index < packets.Length; ++index)
++            {
++                packets[index].actual_length = 0;
++                packets[index].status = unchecked((uint)-(int)Errno.EOPNOTSUPP);
++            }
++            var unsupported = new UsbIpHeader
++            {
++                basic = new() { command = UsbIpCmd.USBIP_RET_SUBMIT, seqnum = basic.seqnum },
++                ret_submit = new()
++                {
++                    status = -(int)Errno.EOPNOTSUPP, number_of_packets = packets.Length,
++                    start_frame = submit.start_frame, error_count = packets.Length,
++                },
++            };
++            Pcap.DumpPacketIsoReply(basic, submit, unsupported.ret_submit, packets, ReadOnlySpan<byte>.Empty);
++            await EndpointChannel.Writer.WriteAsync(Task.FromResult(new RequestReply(basic.seqnum,
++                [.. unsupported.ToBytes(), .. packets.ToBytes()])), cancellationToken);
++            return;
++        }
++
++        Pcap.DumpPacketNonIsoRequest(basic, submit, inbound ? ReadOnlySpan<byte>.Empty : payload);
++        async Task<RequestReply> CompleteAsync()
++        {
++            var status = Errno.SUCCESS;
++            var actual = 0u;
++            if (DescriptorOnly && !(basic.ep == 0 && inbound
++                && ReimsPortCapture.AllowsDescriptorRead(submit.setup.bmRequestType.B, submit.setup.bRequest)))
++            {
++                status = Errno.EPIPE;
++            }
++            else
++            {
++                var token = TrackIo(basic.seqnum, cancellationToken);
++                try
++                {
++                    actual = basic.ep == 0
++                        ? await filter.ControlAsync(submit.setup, inbound, payload, token)
++                        : await filter.TransferAsync(RawEndpoint, submit.transfer_flags, payload, token);
++                    if (actual > payload.Length)
++                    {
++                        actual = 0;
++                        status = Errno.EOVERFLOW;
++                    }
++                }
++                catch (OperationCanceledException)
++                {
++                    status = Errno.ECONNRESET;
++                }
++                catch (ProtocolViolationException)
++                {
++                    status = Errno.EPROTO;
++                }
++                catch (NotSupportedException)
++                {
++                    status = Errno.EOPNOTSUPP;
++                }
++                catch (Win32Exception ex)
++                {
++                    Logger.Debug($"libusb-win32 I/O failed for sequence {basic.seqnum}: {ex.NativeErrorCode}");
++                    status = (WIN32_ERROR)ex.NativeErrorCode switch
++                    {
++                        WIN32_ERROR.ERROR_OPERATION_ABORTED => Errno.ECONNRESET,
++                        WIN32_ERROR.ERROR_GEN_FAILURE => Errno.EPIPE,
++                        WIN32_ERROR.ERROR_SEM_TIMEOUT or WIN32_ERROR.ERROR_TIMEOUT => Errno.ETIME,
++                        _ => Errno.EIO,
++                    };
++                }
++                finally
++                {
++                    UntrackIo(basic.seqnum);
++                }
++            }
++            return NativeFilterReply(basic, submit, payload, status, (int)actual);
++        }
++
++        var reply = CompleteAsync();
++        if (basic.ep == 0 && LibUsbWin32.ChangesDeviceState(submit.setup))
++        {
++            // Let Windows update the active pipes before the next submission.
++            await reply;
++        }
++        await EndpointChannel.Writer.WriteAsync(reply, cancellationToken);
++    }
++
++    RequestReply NativeFilterReply(UsbIpHeaderBasic basic, UsbIpHeaderCmdSubmit submit, byte[] payload, Errno status, int actual)
++    {
++        var reply = new UsbIpHeader
++        {
++            basic = new() { command = UsbIpCmd.USBIP_RET_SUBMIT, seqnum = basic.seqnum },
++            ret_submit = new() { status = -(int)status, actual_length = actual, number_of_packets = submit.number_of_packets },
++        };
++        var data = basic.direction == UsbIpDir.USBIP_DIR_IN ? payload.AsSpan(0, actual) : ReadOnlySpan<byte>.Empty;
++        Pcap.DumpPacketNonIsoReply(basic, submit, reply.ret_submit, data);
++        return new(basic.seqnum, [.. reply.ToBytes(), .. data]);
++    }
++
+     async Task HandleSubmitIsochronousAsync(UsbIpHeaderBasic basic, UsbIpHeaderCmdSubmit submit, CancellationToken cancellationToken)
+     {
+         var buf = new byte[submit.transfer_buffer_length];
+@@ -85,7 +264,7 @@ sealed class AttachedEndpoint
+ 
+         Pcap.DumpPacketIsoRequest(basic, submit, packetDescriptors, basic.direction == UsbIpDir.USBIP_DIR_OUT ? buf : []);
+ 
+-        // VBoxUSB only excepts up to 8 iso packets per ioctl, so we may have to split
++        // VBoxUSB only accepts up to 8 iso packets per ioctl, so we may have to split
+         // the request into multiple ioctls.
+         List<Task> ioctls = [];
+ 
+@@ -93,6 +272,30 @@ sealed class AttachedEndpoint
+         var gcHandle = GCHandle.Alloc(buf, GCHandleType.Pinned);
+         try
+         {
++            var transferToken = TrackIo(basic.seqnum, cancellationToken);
++            async Task SendPacketsAsync(byte[] bytes, int firstPacket, int count)
++            {
++                try
++                {
++                    _ = await Device.IoControlAsync(SUPUSB_IOCTL.SEND_URB, bytes, bytes, cancellationToken: transferToken);
++                    BytesToStruct(bytes, out UsbSupUrb completed);
++                    for (var i = 0; i < count; ++i)
++                    {
++                        packetDescriptors[firstPacket + i].actual_length = completed.IsoPkts[i].cb;
++                        packetDescriptors[firstPacket + i].status = (uint)-(int)ConvertError(completed.IsoPkts[i].stat);
++                    }
++                }
++                catch (Exception e) when (e is OperationCanceledException or Win32Exception or ProtocolViolationException)
++                {
++                    var error = e is OperationCanceledException ? Errno.ECONNRESET : Errno.EIO;
++                    for (var i = 0; i < count; ++i)
++                    {
++                        packetDescriptors[firstPacket + i].actual_length = 0;
++                        packetDescriptors[firstPacket + i].status = (uint)-(int)error;
++                    }
++                }
++            }
++
+             // Now queue as many ioctls as required, each ioctl covering as many iso packets as will fit:
+             // up to 8 ISO packets per URB, or less if the offset does not fit into an ushort anymore.
+             var isoIndex = 0;
+@@ -126,26 +329,13 @@ sealed class AttachedEndpoint
+                 // No more iso packets will fit in this ioctl, or this was all of them, but we do have at least one.
+                 var bytes = new byte[Unsafe.SizeOf<UsbSupUrb>()];
+                 StructToBytes(urb, bytes);
+-                // Note that we are adding the continuation task, not the actual ioctl.
+-                ioctls.Add(Device.IoControlAsync(SUPUSB_IOCTL.SEND_URB, bytes, bytes).ContinueWith((task, state) =>
+-                {
+-                    BytesToStruct(bytes, out urb);
+-
+-                    for (var i = 0; i < urb.numIsoPkts; ++i)
+-                    {
+-                        packetDescriptors[urbIsoOffset + i].actual_length = urb.IsoPkts[i].cb;
+-                        packetDescriptors[urbIsoOffset + i].status = (uint)-(int)ConvertError(urb.IsoPkts[i].stat);
+-                    }
+-                }, cancellationToken, TaskScheduler.Default));
+-
+                 urbBufOffset += (int)urb.len;
++                ioctls.Add(SendPacketsAsync(bytes, urbIsoOffset, (int)urb.numIsoPkts));
+             }
+ 
+             // Continue when all ioctls *and* their continuations have been completed.
+             var replyTask = Task.WhenAll(ioctls).ContinueWith(RequestReply (task, _) =>
+             {
+-                _ = Interlocked.Decrement(ref InterlockedSubmits);
+-
+                 var header = new UsbIpHeader
+                 {
+                     basic = new()
+@@ -201,17 +391,29 @@ sealed class AttachedEndpoint
+         }
+         finally
+         {
+-            _ = Task.WhenAll(ioctls).ContinueWith(task => gcHandle.Free(),
++            _ = Task.WhenAll(ioctls).ContinueWith(_ =>
++            {
++                UntrackIo(basic.seqnum);
++                gcHandle.Free();
++            },
+                 CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+         }
+     }
+ 
+     public async Task HandleSubmitAsync(UsbIpHeaderBasic basic, UsbIpHeaderCmdSubmit submit, CancellationToken cancellationToken)
+     {
+-        _ = Interlocked.Increment(ref InterlockedSubmits);
++        if (NativeFilter is not null)
++        {
++            await HandleNativeFilterAsync(NativeFilter, basic, submit, cancellationToken);
++            return;
++        }
+ 
+         if (basic.EndpointType(submit) == UsbSupTransferType.USBSUP_TRANSFER_TYPE_ISOC)
+         {
++            if (DescriptorOnly)
++            {
++                throw new ProtocolViolationException("Isochronous transfers are disabled in the descriptor-only test");
++            }
+             await HandleSubmitIsochronousAsync(basic, submit, cancellationToken);
+             return;
+         }
+@@ -262,7 +464,28 @@ sealed class AttachedEndpoint
+ 
+         Pcap.DumpPacketNonIsoRequest(basic, submit, basic.direction == UsbIpDir.USBIP_DIR_OUT ? buf.AsSpan(payloadOffset) : ReadOnlySpan<byte>.Empty);
+ 
++        if (DescriptorOnly && !(basic.ep == 0 && basic.direction == UsbIpDir.USBIP_DIR_IN
++            && ReimsPortCapture.AllowsDescriptorRead(submit.setup.bmRequestType.B, submit.setup.bRequest)))
++        {
++            Logger.Debug($"Descriptor-only test stalled endpoint {basic.ep} request {submit.setup.bmRequestType.B:x2}/{submit.setup.bRequest:x2}");
++            var rejected = new UsbIpHeader
++            {
++                basic = new() { command = UsbIpCmd.USBIP_RET_SUBMIT, seqnum = basic.seqnum },
++                ret_submit = new() { status = -(int)Errno.EPIPE, number_of_packets = submit.number_of_packets },
++            };
++            Pcap.DumpPacketNonIsoReply(basic, submit, rejected.ret_submit, ReadOnlySpan<byte>.Empty);
++            await EndpointChannel.Writer.WriteAsync(Task.FromResult(new RequestReply(basic.seqnum, rejected.ToBytes())), cancellationToken);
++            return;
++        }
++
+         Task ioctl;
++        var waitForStateChange = true;
++
++        // Capture synchronous DeviceIoControl errors in the same task as asynchronous errors.
++        async Task ChangeStateAsync(SUPUSB_IOCTL code, byte[] input)
++        {
++            _ = await Device.IoControlAsync(code, input, null, cancellationToken: cancellationToken);
++        }
+ 
+         // Some special submits alter the device/driver state.
+         // We need to await the completion before interpreting the next (possibly already queued) submit.
+@@ -280,8 +503,7 @@ sealed class AttachedEndpoint
+             {
+                 Logger.Debug($"Trapped SET_CONFIGURATION: {setConfig.bConfigurationValue}");
+             }
+-            _ = await Device.IoControlAsync(SUPUSB_IOCTL.USB_SET_CONFIG, StructToBytes(setConfig), null);
+-            ioctl = Task.CompletedTask;
++            ioctl = ChangeStateAsync(SUPUSB_IOCTL.USB_SET_CONFIG, StructToBytes(setConfig));
+         }
+         else if ((basic.ep == 0)
+             && (submit.setup.bmRequestType.B == PInvoke.BMREQUEST_TO_INTERFACE)
+@@ -297,8 +519,7 @@ sealed class AttachedEndpoint
+             {
+                 Logger.Debug($"Trapped SET_INTERFACE: {selectInterface.bInterfaceNumber} -> {selectInterface.bAlternateSetting}");
+             }
+-            _ = await Device.IoControlAsync(SUPUSB_IOCTL.USB_SELECT_INTERFACE, StructToBytes(selectInterface), null);
+-            ioctl = Task.CompletedTask;
++            ioctl = ChangeStateAsync(SUPUSB_IOCTL.USB_SELECT_INTERFACE, StructToBytes(selectInterface));
+         }
+         else if ((basic.ep == 0)
+             && (submit.setup.bmRequestType.B == PInvoke.BMREQUEST_TO_ENDPOINT)
+@@ -314,35 +535,67 @@ sealed class AttachedEndpoint
+             {
+                 Logger.Debug($"Trapped CLEAR_FEATURE: {clearEndpoint.bEndpoint}");
+             }
+-            _ = await Device.IoControlAsync(SUPUSB_IOCTL.USB_CLEAR_ENDPOINT, StructToBytes(clearEndpoint), null);
+-            ioctl = Task.CompletedTask;
++            ioctl = ChangeStateAsync(SUPUSB_IOCTL.USB_CLEAR_ENDPOINT, StructToBytes(clearEndpoint));
++        }
++        else if ((basic.ep == 0)
++            && (basic.direction == UsbIpDir.USBIP_DIR_OUT)
++            && (submit.setup.bmRequestType.B == HubPortOutRequest)
++            && (submit.setup.bRequest == PInvoke.USB_REQUEST_SET_FEATURE)
++            && (submit.setup.wValue.W == HubPortResetFeature)
++            && (submit.setup.wLength == 0)
++            && (requestLength == 0))
++        {
++            // USB/IP represents a port reset with the Linux stub's hub request.
++            // The claimed device handle scopes this IOCTL to the imported device.
++            Logger.Debug("Trapped USB port reset");
++            ioctl = ChangeStateAsync(SUPUSB_IOCTL.USB_RESET, []);
+         }
+         else
+         {
++            waitForStateChange = false;
+             // This is a normal URB, for which the completion is awaited asynchronously.
+-            if (buf.Length > 0)
++            async Task SendUrbAsync()
+             {
+-                // Input or output, exceptions or not, this buffer must be locked until after the ioctl has completed.
+-                var gcHandle = GCHandle.Alloc(buf, GCHandleType.Pinned);
++                GCHandle handle = default;
+                 try
+                 {
+-                    urb.buf = gcHandle.AddrOfPinnedObject();
++                    if (buf.Length != 0)
++                    {
++                        handle = GCHandle.Alloc(buf, GCHandleType.Pinned);
++                        urb.buf = handle.AddrOfPinnedObject();
++                    }
+                     StructToBytes(urb, bytes);
+-                    ioctl = Device.IoControlAsync(SUPUSB_IOCTL.SEND_URB, bytes, bytes);
++                    var transferToken = TrackIo(basic.seqnum, cancellationToken);
++                    try
++                    {
++                        _ = await Device.IoControlAsync(SUPUSB_IOCTL.SEND_URB, bytes, bytes, cancellationToken: transferToken);
++                    }
++                    finally
++                    {
++                        UntrackIo(basic.seqnum);
++                    }
+                 }
+-                catch
++                finally
+                 {
+-                    gcHandle.Free();
+-                    throw;
++                    if (handle.IsAllocated)
++                    {
++                        handle.Free();
++                    }
+                 }
+-                _ = ioctl.ContinueWith(task => gcHandle.Free(),
+-                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+             }
+-            else
++
++            ioctl = SendUrbAsync();
++        }
++
++        if (waitForStateChange)
++        {
++            try
+             {
+-                urb.buf = 0;
+-                StructToBytes(urb, bytes);
+-                ioctl = Device.IoControlAsync(SUPUSB_IOCTL.SEND_URB, bytes, bytes);
++                await ioctl;
++            }
++            catch (Win32Exception)
++            {
++                // Reply with the failed URB below, in endpoint order.
+             }
+         }
+ 
+@@ -351,7 +604,25 @@ sealed class AttachedEndpoint
+ 
+         var replyTask = ioctl.ContinueWith(RequestReply (task, _) =>
+         {
+-            _ = Interlocked.Decrement(ref InterlockedSubmits);
++            if (!task.IsCompletedSuccessfully)
++            {
++                var error = task.Exception?.GetBaseException();
++                if (Logger.IsEnabled(LogLevel.Debug))
++                {
++                    Logger.Debug($"USB IOCTL failed for seq {basic.seqnum}: {error?.Message}");
++                }
++                var failed = new UsbIpHeader
++                {
++                    basic = new() { command = UsbIpCmd.USBIP_RET_SUBMIT, seqnum = basic.seqnum },
++                    ret_submit = new()
++                    {
++                        status = task.IsCanceled ? -(int)Errno.ECONNRESET : -(int)Errno.EIO,
++                        number_of_packets = submit.number_of_packets,
++                    },
++                };
++                Pcap.DumpPacketNonIsoReply(basic, submit, failed.ret_submit, ReadOnlySpan<byte>.Empty);
++                return new(basic.seqnum, failed.ToBytes());
++            }
+ 
+             BytesToStruct(bytes, out urb);
+ 
+@@ -431,87 +702,4 @@ sealed class AttachedEndpoint
+         // asynchronously and in any order, but the replies for each endpoint are sent to the client in original order.
+     }
+ 
+-    // Upon UNLINK, Linux expects the URB to actually be canceled (besides not wanting to know the SUBMIT result,
+-    // which is handled in AttachClient, see there).
+-    //
+-    // Windows is perfectly capable of canceling individual URBs, but the VBoxUSB driver is not. It simply does not
+-    // support CancelIo() for the IOCTL that submits URBs. What it *can* do is abort the entire pipe.
+-    // However, there are two downsides:
+-    // a) Abort is rather "heavy". It does more than just cancel all URBs. So, we don't want to do this if we
+-    //    don't have to. And certainly not more than necessary.
+-    // b) Linux does not expect (although it can handle it) many completion replies if it intends to cancel the URBs.
+-    //    What usually happens is that a Linux driver has multiple outstanding IOs for throughput. For example, on an
+-    //    input pipe they submit 2 to 5 read URBs. While one is completed, the next can immediately be filled while
+-    //    the driver processes the first URBs and "tops up" the read queue. Much like overlapped IO on Windows.
+-    //    Hence, a common sequence for canceling an input pipe is:
+-    //       SUBMIT (pending)
+-    //       SUBMIT (pending)
+-    //       UNLINK (unlinks and cancels the first)
+-    //       UNLINK (unlinks and cancels the second)
+-    //    Of course, there is a race condition. The read may actually be completed before the UNLINK is processed.
+-    //    In that case, Linux will log "the urb (seqnum XXXX) was already given back". This is perfectly normal.
+-    //    However, the most common case is that both URBs will *not* complete and be canceled and unlinked.
+-    //    If we would abort the pipe upon the first UNLINK received, then the second has a very high probability
+-    //    to complete with "aborted" before the second UNLINK request is processed. So for us, it would look like:
+-    //       SUBMIT (pending)
+-    //       SUBMIT (pending)
+-    //       UNLINK (unlinks the first, triggers abort)
+-    //       SUBMIT_REPLY (for the second, as the abort is local to Windows and very fast)
+-    //       UNLINK (fails with "too late", as this comes in later from remote over the TCP wire)
+-    //    Although this would work (i.e., it is acceptable behavior), it clutters the Linux log.
+-    //
+-    // Solution:
+-    // We keep a "pending submit" count for our endpoint. When we receive an UNLINK, but more submits are pending, then
+-    // we actually do not abort the pipe yet. We expect the other UNLINK(s) to follow shortly. We only abort the pipe
+-    // if we received as many UNLINKs as there are pending SUBMITs. And we don't abort at all if there are no pending
+-    // SUBMITs at all. The result is that the behavior on the client (Linux) side looks more like what is intended, with
+-    // a lot less "already given back" log lines.
+-    // The sequence now is:
+-    //       SUBMIT (pending)
+-    //       SUBMIT (pending)
+-    //       UNLINK (unlinks the first, does not trigger abort yet)
+-    //       UNLINK (unlinks the second, triggers abort)
+-    // This *does* assume that Linux will indeed UNLINK all URBs for the endpoint.
+-    //
+-    // Of course, if the SUBMIT completion wins the race, it is still possible that we abort more often than required.
+-    // This cannot be avoided, and is not a problem either. The normal scenario is handled optimally this way.
+-    // It is much better than abort for every UNLINK.
+-
+-    public async Task HandleUnlinkAsync()
+-    {
+-        // NOTE: We sample the current value.
+-        // The interlocked PendingSubmits can only go down by completion at this time.
+-        // It can never go up, as all incrementors are synchronous with this thread.
+-
+-        var pendingSubmits = Interlocked.Read(ref InterlockedSubmits);
+-
+-        if (pendingSubmits == 0)
+-        {
+-            // Apparently, all pending submits won the race.
+-            Logger.Trace($"Unlinking: nothing pending");
+-            UnlinkHoldoffCount = 0;
+-            return;
+-        }
+-
+-        // There are pending SUBMITs, but we only want to abort after receiving all UNLINKS first.
+-        ++UnlinkHoldoffCount;
+-        if (Logger.IsEnabled(LogLevel.Trace))
+-        {
+-            Logger.Trace($"Unlinking: PendingSubmits={pendingSubmits}, PendingUnlinks={UnlinkHoldoffCount}");
+-        }
+-        if (UnlinkHoldoffCount >= pendingSubmits)
+-        {
+-            // NOTE: VBoxUSB does not support canceling individual URBs.
+-            var clearEndpoint = new UsbSupClearEndpoint()
+-            {
+-                bEndpoint = RawEndpoint,
+-            };
+-            // Just like for CLEAR_FEATURE, we are going to wait until this finishes,
+-            // in order to avoid races with subsequent SUBMIT to the same endpoint.
+-            Logger.Trace($"Aborting endpoint");
+-            _ = await Device.IoControlAsync(SUPUSB_IOCTL.USB_ABORT_ENDPOINT, StructToBytes(clearEndpoint), null);
+-
+-            UnlinkHoldoffCount = 0;
+-        }
+-    }
+ }
+diff --git a/Usbipd/ClientContext.cs b/Usbipd/ClientContext.cs
+index 68e29edead980931a373c41b71759c999ea03a50..788ddddd286723b2ee1ca64bebe2bd7c67b0c8b5 100644
+--- a/Usbipd/ClientContext.cs
++++ b/Usbipd/ClientContext.cs
+@@ -15,6 +15,7 @@ sealed partial class ClientContext : IDisposable
+     /// Canonical remote client IP address (either IPv4 or IPv6).
+     /// </summary>
+     public IPAddress ClientAddress { get; set; } = IPAddress.Any;
++    public ReimsPortCapture? ReimsCapture { get; set; }
+     public BusId? AttachedBusId { get; set; }
+     public DeviceFile? AttachedDevice { get; set; }
+ 
+diff --git a/Usbipd/ConnectedClient.cs b/Usbipd/ConnectedClient.cs
+index 3d02bbc4fcb4a956f4916c25b51fe62dd41ef7ea..237c7daffe7f9d318e6d5345f7844dc86ac7c39b 100644
+--- a/Usbipd/ConnectedClient.cs
++++ b/Usbipd/ConnectedClient.cs
+@@ -87,15 +87,37 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+ 
+     async Task HandleRequestDeviceListAsync(CancellationToken cancellationToken)
+     {
++        var capture = ClientContext.ReimsCapture;
++        IEnumerable<Device> devices = capture is null
++            ? GetDevicesAvailableForClient(ClientContext.ClientAddress)
++            : capture.Select(DeviceExtensions.GetAll(), WindowsDevice.GetPresentLocationPaths) is Device selected ? [selected] : [];
+         var exportedDevices = new List<ExportedDevice>();
+-        foreach (var device in GetDevicesAvailableForClient(ClientContext.ClientAddress))
++        foreach (var device in devices)
+         {
+             try
+             {
+-                exportedDevices.Add(await ExportedDevice.GetExportedDevice(device, cancellationToken));
++                var exported = await ExportedDevice.GetExportedDevice(device, cancellationToken);
++                if (capture is null)
++                {
++                    exportedDevices.Add(exported);
++                }
++                else if (capture.AllowsDescriptorCount(exported.NumConfigurations)
++                    && device.HardwareId == new VidPid(exported.VendorId, exported.ProductId))
++                {
++                    if (capture.UsesLibUsbWin32)
++                    {
++                        if (!WindowsDevice.TryCreate(device.InstanceId, out var candidate) || !capture.Matches(candidate, device.HardwareId))
++                        {
++                            continue;
++                        }
++                        using var filter = await LibUsbWin32.OpenAsync(candidate, cancellationToken);
++                    }
++                    exportedDevices.Add(exported with { BusId = capture.BusId });
++                }
+             }
+             catch (ConfigurationManagerException) { }
+             catch (Win32Exception) { }
++            catch (FileNotFoundException) when (capture?.UsesLibUsbWin32 == true) { }
+         }
+ 
+         await SendOpCodeAsync(OpCode.OP_REP_DEVLIST, Status.ST_OK);
+@@ -124,12 +146,34 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+             }
+         }
+ 
++        var capture = ClientContext.ReimsCapture;
++        var usesLibUsbWin32 = capture?.UsesLibUsbWin32 == true;
++        if (capture is not null)
++        {
++            if (busId != capture.BusId || !IPAddress.IsLoopback(ClientContext.ClientAddress))
++            {
++                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NODEV);
++                return;
++            }
++            if (!capture.TryAcquire())
++            {
++                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_DEV_BUSY);
++                return;
++            }
++        }
++
+         // whatever happens, try to report "something" to the client
+         var status = Status.ST_ERROR;
+ 
+         VBoxUsbMon? mon = null;
++        ulong? filterId = null;
++        WindowsDevice? captureDevice = null;
++        WindowsDevice? nativeFilterDevice = null;
++        var restoreDevice = false;
+         try
+         {
++            Device? device;
++            if (capture is null)
+             {
+                 // Auto-bind if necessary *and* allowed.
+                 var bindDevice = GetDevicesAvailableForClient(ClientContext.ClientAddress).SingleOrDefault(d => d.BusId.HasValue && d.BusId.Value == busId);
+@@ -144,16 +188,19 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+                     Logger.AutoBind(ClientContext.ClientAddress, busId, bindDevice.InstanceId);
+                     UsbipdRegistry.Instance.Persist(bindDevice.InstanceId, bindDevice.Description);
+                 }
++                device = UsbipdRegistry.Instance.GetBoundDevices().SingleOrDefault(d => d.BusId.HasValue && d.BusId.Value == busId);
+             }
+-
+-            var device = UsbipdRegistry.Instance.GetBoundDevices().SingleOrDefault(d => d.BusId.HasValue && d.BusId.Value == busId);
+-            if (device is null)
++            else
++            {
++                // The chosen physical connector can expose a new PnP instance and a new bus ID.
++                // The scoped server uses a fixed USB/IP name and does not create share entries.
++                device = capture.Select(DeviceExtensions.GetAll(), WindowsDevice.GetPresentLocationPaths);
++            }
++            if (device?.BusId is not BusId physicalBusId)
+             {
+                 await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NODEV);
+                 return;
+             }
+-            Debug.Assert(device.BusId.HasValue);
+-            Debug.Assert(device.PersistedGuid.HasValue);
+ 
+             if (device.ClientIPAddress is not null)
+             {
+@@ -162,28 +209,52 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+             }
+ 
+             var exportedDevice = await ExportedDevice.GetExportedDevice(device, cancellationToken);
++            if (capture is not null && !capture.AllowsDescriptorCount(exportedDevice.NumConfigurations))
++            {
++                Logger.Debug($"Scoped USB capture declined {exportedDevice.NumConfigurations} reported configurations");
++                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NA);
++                return;
++            }
+ 
+             status = Status.ST_NA;
+ 
+-            ulong filterId = 0;
+             try
+             {
+-                if (!WindowsDevice.TryCreate(device.InstanceId, out var windowsDevice))
++                if (!WindowsDevice.TryCreate(device.InstanceId, out var windowsDevice)
++                    || (capture is not null && (!capture.Matches(windowsDevice, device.HardwareId)
++                        || windowsDevice.BusId != physicalBusId
++                        || device.HardwareId != new VidPid(exportedDevice.VendorId, exportedDevice.ProductId))))
+                 {
+                     await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NODEV);
+                     return;
+                 }
+-                // We use the modern way to restart the device, which works much better than the obsolete VBoxUsbMon port cycling.
+-                using var restartingDevice = new RestartingDevice(windowsDevice);
+-                if (!windowsDevice.HasVBoxDriver)
++                if (usesLibUsbWin32)
++                {
++                    nativeFilterDevice = windowsDevice;
++                }
++                else
+                 {
+-                    mon = new VBoxUsbMon();
+-                    var version = await mon.GetVersion();
+-                    if (!VBoxUsbMon.IsVersionSupported(version))
++                    var hasVBoxDriver = windowsDevice.HasVBoxDriver;
++                    restoreDevice = capture is null || !hasVBoxDriver;
++                    if (restoreDevice)
++                    {
++                        using var restartingDevice = new RestartingDevice(windowsDevice);
++                        if (!hasVBoxDriver)
++                        {
++                            mon = new VBoxUsbMon();
++                            var version = await mon.GetVersion();
++                            if (!VBoxUsbMon.IsVersionSupported(version))
++                            {
++                                throw new NotSupportedException($"VBoxUsbMon version {version.major}.{version.minor} is not supported.");
++                            }
++                            filterId = await mon.AddFilter(exportedDevice);
++                        }
++                    }
++                    else
+                     {
+-                        throw new NotSupportedException($"VBoxUsbMon version {version.major}.{version.minor} is not supported.");
++                        // Cycling an already captured port can undo the device's new mode.
++                        Logger.Debug($"Reusing the VBoxUSB driver on scoped USB port {physicalBusId}");
+                     }
+-                    filterId = await mon.AddFilter(exportedDevice);
+                 }
+             }
+             catch (ConfigurationManagerException ex) when (ex.ConfigRet == CONFIGRET.CR_REMOVE_VETOED)
+@@ -194,38 +265,84 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+             }
+ 
+             status = Status.ST_DEV_ERR;
++            Func<WindowsDevice, Task>? validateDevice = null;
++            if (capture is not null)
++            {
++                validateDevice = async candidate =>
++                {
++                    // Filter installation can re-enumerate the device. Recheck topology and the
++                    // live descriptors while the candidate is open but before claiming it.
++                    if (candidate.BusId != physicalBusId || !capture.Matches(candidate, device.HardwareId))
++                    {
++                        status = Status.ST_NODEV;
++                        throw new ProtocolViolationException("The scoped USB device moved during capture");
++                    }
++                    var current = await ExportedDevice.GetExportedDevice(candidate, device.InstanceId, physicalBusId, cancellationToken);
++                    if (device.HardwareId != new VidPid(current.VendorId, current.ProductId))
++                    {
++                        status = Status.ST_NODEV;
++                        throw new ProtocolViolationException("The scoped USB device changed identity during capture");
++                    }
++                    captureDevice = candidate;
++                    if (!capture.AllowsDescriptorCount(current.NumConfigurations))
++                    {
++                        status = Status.ST_NA;
++                        throw new ProtocolViolationException($"The scoped USB device now advertises {current.NumConfigurations} configurations");
++                    }
++                    exportedDevice = current;
++                };
++            }
+             var sw = new Stopwatch();
+             sw.Start();
+-            (var vboxDevice, ClientContext.AttachedDevice) = await VBoxUsb.ClaimDevice(device.BusId.Value);
++            WindowsDevice attachedDevice;
++            if (nativeFilterDevice is not null)
++            {
++                status = Status.ST_NA;
++                await validateDevice!(nativeFilterDevice);
++                ClientContext.AttachedDevice = await LibUsbWin32.OpenAsync(nativeFilterDevice, cancellationToken);
++                attachedDevice = nativeFilterDevice;
++            }
++            else
++            {
++                (attachedDevice, ClientContext.AttachedDevice) = await VBoxUsb.ClaimDevice(physicalBusId, validateDevice, cancellationToken);
++            }
++            captureDevice = attachedDevice;
+             sw.Stop();
+             if (Logger.IsEnabled(LogLevel.Debug))
+             {
+                 Logger.Debug($"Claiming took {sw.ElapsedMilliseconds} ms");
++                if (capture is not null)
++                {
++                    Logger.Debug($"Reims USB {busId} attached physical {physicalBusId}, USB ID {device.HardwareId}, "
++                        + $"configurations: {exportedDevice.NumConfigurations}, reconnect elapsed ms: {capture.SinceLastDetach?.TotalMilliseconds:F0}");
++                }
+             }
+-            ClientContext.AttachedBusId = device.BusId;
++            ClientContext.AttachedBusId = busId;
+ 
+             CM_Unregister_NotificationSafeHandle? notification = null;
++            RegisteredWaitHandle? removalWait = null;
++            RegisteredWaitHandle? unbindWait = null;
++            using var attachedClientTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
++            using var removalEvent = new ManualResetEvent(false);
++            using var unbindEvent = new AutoResetEvent(false);
+             Logger.ClientAttach(ClientContext.ClientAddress, busId, device.InstanceId);
+             try
+             {
+-                status = Status.ST_OK;
+-                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_OK);
+-                exportedDevice.Serialize(Stream, false);
+-
+-                // setup token to free device
+-                using var attachedClientTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+-                using var cancelEvent = new AutoResetEvent(false);
+-                _ = ThreadPool.RegisterWaitForSingleObject(cancelEvent, (state, timedOut) =>
++                void CancelTransfers(object? state, bool timedOut)
+                 {
+-                    Logger.Debug("Unbind or unplug while attached");
++                    if (state is string message)
++                    {
++                        Logger.Debug(message);
++                    }
+                     try
+                     {
+                         attachedClientTokenSource.Cancel();
+                     }
+                     catch (ObjectDisposedException) { }
+-                }, null, Timeout.Infinite, true);
++                }
+ 
+                 // Detect unplug.
++                removalWait = ThreadPool.RegisterWaitForSingleObject(removalEvent, CancelTransfers, "PnP removed the attached device", Timeout.Infinite, true);
+                 unsafe // DevSkim: ignore DS172412
+                 {
+                     CM_NOTIFY_FILTER filter = new()
+@@ -250,18 +367,32 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+                         return (uint)WIN32_ERROR.ERROR_SUCCESS;
+                     }
+ 
+-                    PInvoke.CM_Register_Notification(filter, (void*)cancelEvent.SafeWaitHandle.DangerousGetHandle(), &callback, out notification)
++                    PInvoke.CM_Register_Notification(filter, (void*)removalEvent.SafeWaitHandle.DangerousGetHandle(), &callback, out notification)
+                         .ThrowOnError(nameof(PInvoke.CM_Register_Notification));
+                 }
++                if (capture is not null && (!attachedDevice.IsPresent || removalEvent.WaitOne(0)))
++                {
++                    status = Status.ST_NODEV;
++                    throw new FileNotFoundException("The scoped USB device disappeared during capture");
++                }
++
++                status = Status.ST_OK;
++                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_OK);
++                (exportedDevice with { BusId = busId }).Serialize(Stream, false);
+ 
+-                // Detect unbind.
+-                using var attachedKey = UsbipdRegistry.Instance.SetDeviceAsAttached(device.PersistedGuid.Value, device.BusId.Value, ClientContext.ClientAddress,
+-                    vboxDevice.InstanceId);
+-                var result = PInvoke.RegNotifyChangeKeyValue(attachedKey.Handle, false,
+-                    Windows.Win32.System.Registry.REG_NOTIFY_FILTER.REG_NOTIFY_THREAD_AGNOSTIC, cancelEvent.SafeWaitHandle, true);
+-                if (result != WIN32_ERROR.ERROR_SUCCESS)
++                // Detect explicit unbind for ordinary shared devices.
++                using var attachedKey = !usesLibUsbWin32 && device.PersistedGuid is Guid guid
++                    ? UsbipdRegistry.Instance.SetDeviceAsAttached(guid, physicalBusId, ClientContext.ClientAddress, attachedDevice.InstanceId)
++                    : null;
++                if (attachedKey is not null)
+                 {
+-                    throw new Win32Exception((int)result, nameof(PInvoke.RegNotifyChangeKeyValue));
++                    unbindWait = ThreadPool.RegisterWaitForSingleObject(unbindEvent, CancelTransfers, "Device was unbound", Timeout.Infinite, true);
++                    var result = PInvoke.RegNotifyChangeKeyValue(attachedKey.Handle, false,
++                        Windows.Win32.System.Registry.REG_NOTIFY_FILTER.REG_NOTIFY_THREAD_AGNOSTIC, unbindEvent.SafeWaitHandle, true);
++                    if (result != WIN32_ERROR.ERROR_SUCCESS)
++                    {
++                        throw new Win32Exception((int)result, nameof(PInvoke.RegNotifyChangeKeyValue));
++                    }
+                 }
+ 
+                 await ServiceProvider.GetRequiredService<AttachedClient>().RunAsync(attachedClientTokenSource.Token);
+@@ -269,23 +400,24 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+             finally
+             {
+                 notification?.Dispose();
++                _ = removalWait?.Unregister(null);
++                _ = unbindWait?.Unregister(null);
+ 
+-                _ = UsbipdRegistry.Instance.SetDeviceAsDetached(device.PersistedGuid.Value);
++                if (!usesLibUsbWin32 && device.PersistedGuid is Guid guid)
++                {
++                    _ = UsbipdRegistry.Instance.SetDeviceAsDetached(guid);
++                }
+ 
+                 ClientContext.AttachedDevice.Dispose();
++                capture?.RecordDetach();
+ 
+                 Logger.ClientDetach(ClientContext.ClientAddress, busId, device.InstanceId);
+ 
+-                try
++                if (capture is not null && removalEvent.WaitOne(0))
+                 {
+-                    // We use the modern way to restart the device, which works much better than the obsolete VBoxUsbMon port cycling.
+-                    using var restartingDevice = new RestartingDevice(vboxDevice);
+-                    if (mon is not null)
+-                    {
+-                        await mon.RemoveFilter(filterId);
+-                    }
++                    // The next mode may already be starting on this port.
++                    restoreDevice = false;
+                 }
+-                catch (ConfigurationManagerException) { }
+             }
+         }
+         catch
+@@ -306,7 +438,35 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+         }
+         finally
+         {
+-            mon?.Dispose();
++            RestartingDevice? restartingDevice = null;
++            try
++            {
++                if (restoreDevice && captureDevice is { IsPresent: true })
++                {
++                    try
++                    {
++                        restartingDevice = new RestartingDevice(captureDevice);
++                    }
++                    catch (ConfigurationManagerException) { }
++                }
++                if (mon is not null && filterId is ulong temporaryFilter)
++                {
++                    try
++                    {
++                        await mon.RemoveFilter(temporaryFilter);
++                    }
++                    catch (Exception e) when (e is Win32Exception or UnexpectedResultException)
++                    {
++                        Logger.ClientError(e);
++                    }
++                }
++            }
++            finally
++            {
++                restartingDevice?.Dispose();
++                mon?.Dispose();
++                capture?.Release();
++            }
+         }
+     }
+ 
+diff --git a/Usbipd/DeviceFile.cs b/Usbipd/DeviceFile.cs
+index 6c57d7f1ff4cb1fc43171f585265e70b42c55ba8..be07b1ca249fbcd39f233bc0f5eb6c3837d5363b 100644
+--- a/Usbipd/DeviceFile.cs
++++ b/Usbipd/DeviceFile.cs
+@@ -15,10 +15,14 @@ namespace Usbipd;
+ sealed partial class DeviceFile : IDisposable
+ {
+     public DeviceFile(string fileName)
+-    {
+-        FileHandle = PInvoke.CreateFile(fileName, (uint)(FILE_ACCESS_RIGHTS.FILE_READ_DATA | FILE_ACCESS_RIGHTS.FILE_WRITE_DATA),
++        : this(PInvoke.CreateFile(fileName, (uint)(FILE_ACCESS_RIGHTS.FILE_READ_DATA | FILE_ACCESS_RIGHTS.FILE_WRITE_DATA),
+             FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE,
+-            null, FILE_CREATION_DISPOSITION.OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OVERLAPPED, null);
++            null, FILE_CREATION_DISPOSITION.OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OVERLAPPED, null))
++    { }
++
++    internal DeviceFile(SafeFileHandle fileHandle)
++    {
++        FileHandle = fileHandle;
+ 
+         try
+         {
+@@ -48,27 +52,49 @@ sealed partial class DeviceFile : IDisposable
+         return (HANDLE)FileHandle.DangerousGetHandle();
+     }
+ 
+-    public Task<uint> IoControlAsync(uint ioControlCode, byte[]? input, byte[]? output, bool exactOutput = true)
++    public Task<uint> IoControlAsync(uint ioControlCode, byte[]? input, byte[]? output, bool exactOutput = true,
++        CancellationToken cancellationToken = default)
++    {
++        unsafe // DevSkim: ignore DS172412
++        {
++            return StartOverlappedIo(
++                (NativeOverlapped* pointer, out uint bytes) => PInvoke.DeviceIoControl(FileHandle, ioControlCode, input, output, out bytes, pointer),
++                input, output, exactOutput, cancellationToken);
++        }
++    }
++
++    internal unsafe delegate BOOL OverlappedIo(NativeOverlapped* overlapped, out uint bytesReturned);
++
++    internal Task<uint> StartOverlappedIo(OverlappedIo start, byte[]? input, byte[]? output, bool exactOutput,
++        CancellationToken cancellationToken)
+     {
++        cancellationToken.ThrowIfCancellationRequested();
+         var taskCompletionSource = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+ 
+         unsafe // DevSkim: ignore DS172412
+         {
+             void OnCompletion(uint errorCode, uint numBytes, NativeOverlapped* nativeOverlapped)
+             {
+-                BoundHandle.FreeNativeOverlapped(nativeOverlapped);
++                if (!cancellationToken.CanBeCanceled)
++                {
++                    BoundHandle.FreeNativeOverlapped(nativeOverlapped);
++                }
+                 if ((WIN32_ERROR)errorCode == WIN32_ERROR.ERROR_SUCCESS)
+                 {
+                     if (exactOutput && ((output?.Length ?? 0) != numBytes))
+                     {
+                         taskCompletionSource.SetException(
+-                            new ProtocolViolationException($"DeviceIoControl returned {numBytes} bytes, expected {output?.Length ?? 0}"));
++                            new ProtocolViolationException($"Overlapped I/O returned {numBytes} bytes, expected {output?.Length ?? 0}"));
+                     }
+                     else
+                     {
+                         taskCompletionSource.SetResult(numBytes);
+                     }
+                 }
++                else if ((WIN32_ERROR)errorCode == WIN32_ERROR.ERROR_OPERATION_ABORTED && cancellationToken.IsCancellationRequested)
++                {
++                    taskCompletionSource.SetCanceled(cancellationToken);
++                }
+                 else
+                 {
+                     taskCompletionSource.SetException(new Win32Exception((int)errorCode));
+@@ -76,35 +102,70 @@ sealed partial class DeviceFile : IDisposable
+             }
+ 
+             var nativeOverlapped = BoundHandle.AllocateNativeOverlapped(OnCompletion, null, new object?[] { input, output });
+-            if (PInvoke.DeviceIoControl(FileHandle, ioControlCode, input, output, out var bytesReturned, nativeOverlapped))
+-            {
+-                // synchronous completion (will not call OnCompletion due to FILE_SKIP_COMPLETION_PORT_ON_SUCCESS).
+-                BoundHandle.FreeNativeOverlapped(nativeOverlapped);
+-                return exactOutput && ((output?.Length ?? 0) != bytesReturned)
+-                    ? throw new ProtocolViolationException($"DeviceIoControl returned {bytesReturned} bytes, expected {output?.Length ?? 0}")
+-                    : Task.FromResult(bytesReturned);
+-            }
+-            else
++            var pending = false;
++            try
+             {
++                if (start(nativeOverlapped, out var bytesReturned))
++                {
++                    // Synchronous completion skips the callback via FILE_SKIP_COMPLETION_PORT_ON_SUCCESS.
++                    return exactOutput && ((output?.Length ?? 0) != bytesReturned)
++                        ? throw new ProtocolViolationException($"Overlapped I/O returned {bytesReturned} bytes, expected {output?.Length ?? 0}")
++                        : Task.FromResult(bytesReturned);
++                }
+                 var errorCode = (WIN32_ERROR)Marshal.GetLastPInvokeError();
+-                if (errorCode == WIN32_ERROR.ERROR_IO_PENDING)
++                if (errorCode != WIN32_ERROR.ERROR_IO_PENDING)
+                 {
+-                    // asynchronous pending (will eventually call OnCompletion).
+-                    return taskCompletionSource.Task;
++                    throw new Win32Exception((int)errorCode);
+                 }
+-                else
++                pending = true;
++                return cancellationToken.CanBeCanceled
++                    ? WaitForPendingIoAsync(taskCompletionSource.Task, (nint)nativeOverlapped, cancellationToken)
++                    : taskCompletionSource.Task;
++            }
++            finally
++            {
++                if (!pending)
+                 {
+-                    // synchronous error (will not call OnCompletion).
+                     BoundHandle.FreeNativeOverlapped(nativeOverlapped);
+-                    throw new Win32Exception((int)errorCode);
+                 }
+             }
+         }
+     }
+ 
+-    public Task<uint> IoControlAsync<T>(T ioControlCode, byte[]? input, byte[]? output, bool exactOutput = true) where T : Enum
++    public Task<uint> IoControlAsync<T>(T ioControlCode, byte[]? input, byte[]? output, bool exactOutput = true,
++        CancellationToken cancellationToken = default) where T : Enum
++    {
++        return IoControlAsync((uint)(object)ioControlCode, input, output, exactOutput, cancellationToken);
++    }
++
++    async Task<uint> WaitForPendingIoAsync(Task<uint> completion, nint overlapped, CancellationToken cancellationToken)
+     {
+-        return IoControlAsync((uint)(object)ioControlCode, input, output, exactOutput);
++        var registration = cancellationToken.UnsafeRegister(static state =>
++        {
++            var (file, pointer) = ((SafeFileHandle, nint))state!;
++            unsafe // DevSkim: ignore DS172412
++            {
++                try
++                {
++                    // Windows may already have completed the request. Its completion owns the result.
++                    _ = PInvoke.CancelIoEx(file, (NativeOverlapped*)pointer);
++                }
++                catch (ObjectDisposedException) { }
++            }
++        }, (FileHandle, overlapped));
++        try
++        {
++            return await completion;
++        }
++        finally
++        {
++            // The pointer must stay unique until both the I/O and its cancellation callback end.
++            await registration.DisposeAsync();
++            unsafe // DevSkim: ignore DS172412
++            {
++                BoundHandle.FreeNativeOverlapped((NativeOverlapped*)overlapped);
++            }
++        }
+     }
+ 
+     bool IsDisposed;
+diff --git a/Usbipd/ExportedDevice.cs b/Usbipd/ExportedDevice.cs
+index c723538cb20ab4d0149219c86826a0f772a1d048..32de41737265cb87779937b7f6f1d06a03f45972 100644
+--- a/Usbipd/ExportedDevice.cs
++++ b/Usbipd/ExportedDevice.cs
+@@ -77,7 +77,7 @@ sealed record ExportedDevice(string InstanceId, BusId BusId, Linux.UsbDeviceSpee
+         }
+     }
+ 
+-    static async Task<List<(byte, byte, byte)>> GetInterfacesAsync(DeviceFile hub, ushort connectionIndex)
++    static async Task<List<(byte, byte, byte)>> GetInterfacesAsync(DeviceFile hub, ushort connectionIndex, CancellationToken cancellationToken)
+     {
+         var result = new List<(byte, byte, byte)>();
+ 
+@@ -91,7 +91,7 @@ sealed record ExportedDevice(string InstanceId, BusId BusId, Linux.UsbDeviceSpee
+             // All other fields are ignored on input (they are implied by the IOCTL code).
+             request.ConnectionIndex = connectionIndex;
+             request.SetupPacket.wValue = (ushort)(PInvoke.USB_CONFIGURATION_DESCRIPTOR_TYPE << 8);
+-            _ = await hub.IoControlAsync(PInvoke.IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, buffer, buffer);
++            _ = await hub.IoControlAsync(PInvoke.IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, buffer, buffer, cancellationToken: cancellationToken);
+             ref var configurationDescriptor = ref MemoryMarshal.AsRef<USB_CONFIGURATION_DESCRIPTOR>(buffer.AsSpan(Unsafe.SizeOf<USB_DESCRIPTOR_REQUEST>()));
+             totalConfigurationLength = configurationDescriptor.wTotalLength;
+         }
+@@ -102,7 +102,7 @@ sealed record ExportedDevice(string InstanceId, BusId BusId, Linux.UsbDeviceSpee
+             // All other fields are ignored on input (they are implied by the IOCTL code).
+             request.ConnectionIndex = connectionIndex;
+             request.SetupPacket.wValue = (ushort)(PInvoke.USB_CONFIGURATION_DESCRIPTOR_TYPE << 8);
+-            _ = await hub.IoControlAsync(PInvoke.IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, buffer, buffer);
++            _ = await hub.IoControlAsync(PInvoke.IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, buffer, buffer, cancellationToken: cancellationToken);
+ 
+             var offset = Unsafe.SizeOf<USB_DESCRIPTOR_REQUEST>();
+             while (offset < buffer.Length)
+@@ -137,11 +137,11 @@ sealed record ExportedDevice(string InstanceId, BusId BusId, Linux.UsbDeviceSpee
+         return result;
+     }
+ 
+-    public static async Task<ExportedDevice> GetExportedDevice(Device device, CancellationToken cancellationToken)
++    public static Task<ExportedDevice> GetExportedDevice(Device device, CancellationToken cancellationToken)
+     {
+         cancellationToken.ThrowIfCancellationRequested();
+ 
+-        if (!device.BusId.HasValue)
++        if (device.BusId is not BusId busId)
+         {
+             throw new ArgumentException("device is not connected", nameof(device));
+         }
+@@ -152,27 +152,33 @@ sealed record ExportedDevice(string InstanceId, BusId BusId, Linux.UsbDeviceSpee
+         {
+             throw new FileNotFoundException();
+         }
++        return GetExportedDevice(windowsDevice, device.InstanceId, busId, cancellationToken);
++    }
++
++    public static async Task<ExportedDevice> GetExportedDevice(WindowsDevice windowsDevice, string instanceId, BusId busId,
++        CancellationToken cancellationToken)
++    {
++        cancellationToken.ThrowIfCancellationRequested();
+         using var hubFile = windowsDevice.OpenHubInterface();
+-        using var cancellationTokenRegistration = cancellationToken.Register(hubFile.Dispose);
+         try
+         {
+-            var data = new USB_NODE_CONNECTION_INFORMATION_EX() { ConnectionIndex = device.BusId.Value.Port };
++            var data = new USB_NODE_CONNECTION_INFORMATION_EX() { ConnectionIndex = busId.Port };
+             var buf = StructToBytes(data);
+-            _ = await hubFile.IoControlAsync(PInvoke.IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX, buf, buf);
++            _ = await hubFile.IoControlAsync(PInvoke.IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX, buf, buf, cancellationToken: cancellationToken);
+             BytesToStruct(buf, out data);
+ 
+             var speed = MapWindowsSpeedToLinuxSpeed((USB_DEVICE_SPEED)data.Speed);
+ 
+             var data2 = new USB_NODE_CONNECTION_INFORMATION_EX_V2()
+             {
+-                ConnectionIndex = device.BusId.Value.Port,
++                ConnectionIndex = busId.Port,
+                 Length = (uint)Unsafe.SizeOf<USB_NODE_CONNECTION_INFORMATION_EX_V2>(),
+             };
+             data2.SupportedUsbProtocols.Usb110 = true;
+             data2.SupportedUsbProtocols.Usb200 = true;
+             data2.SupportedUsbProtocols.Usb300 = true;
+             var buf2 = StructToBytes(data2);
+-            _ = await hubFile.IoControlAsync(PInvoke.IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2, buf2, buf2);
++            _ = await hubFile.IoControlAsync(PInvoke.IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2, buf2, buf2, cancellationToken: cancellationToken);
+             BytesToStruct(buf2, out data2);
+ 
+             if (data2.SupportedUsbProtocols.Usb300)
+@@ -201,13 +207,14 @@ sealed record ExportedDevice(string InstanceId, BusId BusId, Linux.UsbDeviceSpee
+                 // Failure is not fatal, it just means that the export data will not contain
+                 // the interface list, which only makes the identification of the
+                 // device by the user a little more difficult.
+-                interfaces = await GetInterfacesAsync(hubFile, device.BusId.Value.Port);
++                interfaces = await GetInterfacesAsync(hubFile, busId.Port, cancellationToken);
+             }
+             catch (Win32Exception) { }
++            cancellationToken.ThrowIfCancellationRequested();
+ 
+             var exportedDevice = new ExportedDevice(
+-                InstanceId: device.InstanceId,
+-                BusId: device.BusId.Value,
++                InstanceId: instanceId,
++                BusId: busId,
+                 Speed: speed,
+                 VendorId: data.DeviceDescriptor.idVendor,
+                 ProductId: data.DeviceDescriptor.idProduct,
+@@ -221,7 +228,7 @@ sealed record ExportedDevice(string InstanceId, BusId BusId, Linux.UsbDeviceSpee
+ 
+             return exportedDevice;
+         }
+-        catch (ObjectDisposedException)
++        catch (Win32Exception)
+         {
+             cancellationToken.ThrowIfCancellationRequested();
+             throw;
+diff --git a/Usbipd/Interop/Linux.cs b/Usbipd/Interop/Linux.cs
+index b59b18796a4d0eda68e2a367e4507a2e80dd89cc..ddc66aca638aded6a09eabd0bbdf6a958b76b878 100644
+--- a/Usbipd/Interop/Linux.cs
++++ b/Usbipd/Interop/Linux.cs
+@@ -22,6 +22,8 @@ static class Linux
+     {
+         SUCCESS = 0,
+         /// <summary>linux: errno-base.h</summary>
++        EIO = 5,
++        /// <summary>linux: errno-base.h</summary>
+         EPIPE = 32,
+         /// <summary>linux: errno.h</summary>
+         ETIME = 62,
+@@ -32,6 +34,8 @@ static class Linux
+         /// <summary>linux: errno.h</summary>
+         EILSEQ = 84,
+         /// <summary>linux: errno.h</summary>
++        EOPNOTSUPP = 95,
++        /// <summary>linux: errno.h</summary>
+         ECONNRESET = 104,
+         /// <summary>linux: errno.h</summary>
+         EREMOTEIO = 121,
+diff --git a/Usbipd/LibUsbWin32.cs b/Usbipd/LibUsbWin32.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f239e4cbbadaded9c931ee3b507966bfc3c92eb
+--- /dev/null
++++ b/Usbipd/LibUsbWin32.cs
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++using System.Buffers.Binary;
++using System.ComponentModel;
++using System.Globalization;
++using System.Net;
++using System.Text;
++using Windows.Win32.Devices.Usb;
++using Windows.Win32.Foundation;
++
++namespace Usbipd;
++
++/// <summary>
++/// I/O for an already installed libusb-win32 filter on a specifically selected
++/// device. The driver ABI is pinned to libusb-win32 release_1.4.0.2.
++/// </summary>
++sealed class LibUsbWin32(Func<uint, byte[], byte[]?, CancellationToken, Task<uint>> ioctl)
++{
++    const uint SetConfiguration = 0x222004;
++    const uint GetConfiguration = 0x222008;
++    const uint SetInterface = 0x22200c;
++    const uint GetInterface = 0x222010;
++    const uint BulkOut = 0x222029;
++    const uint BulkIn = 0x22202e;
++    const uint ResetEndpoint = 0x222038;
++    const uint AbortEndpoint = 0x22203c;
++    const uint ResetDevice = 0x222040;
++    const uint GetVersion = 0x222048;
++    const uint GetDeviceProperty = 0x222400;
++    const uint ControlOut = 0x222429;
++    const uint ControlIn = 0x22242e;
++    const uint PdoNameProperty = 11;
++    const uint TimeoutMs = 5000;
++
++    public LibUsbWin32(DeviceFile file) : this((code, input, output, token) => file.IoControlAsync(code, input, output, false, token))
++    { }
++
++    static byte[] MakeRequest(uint first = 0, uint second = 0)
++    {
++        // libusb_request begins with a timeout and a 20-byte packed union.
++        var request = new byte[24];
++        BinaryPrimitives.WriteUInt32LittleEndian(request, TimeoutMs);
++        BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(4), first);
++        BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(8), second);
++        return request;
++    }
++
++    public static async Task<DeviceFile> OpenAsync(WindowsDevice device, CancellationToken cancellationToken)
++    {
++        var expectedName = device.PhysicalDeviceObjectName;
++        if (string.IsNullOrEmpty(expectedName))
++        {
++            throw new FileNotFoundException("No physical device object name for the selected USB device.");
++        }
++
++        DeviceFile? selected = null;
++        try
++        {
++            for (var index = 1; index < 256; index++)
++            {
++                cancellationToken.ThrowIfCancellationRequested();
++                DeviceFile? candidate = null;
++                try
++                {
++                    var number = index.ToString("D4", CultureInfo.InvariantCulture);
++                    candidate = new DeviceFile(@"\\.\libusb0-" + number);
++                    var buffer = new byte[1024];
++                    var length = await candidate.IoControlAsync(GetDeviceProperty, MakeRequest(PdoNameProperty), buffer, false, cancellationToken);
++                    if (length > buffer.Length || length % 2 != 0
++                        || !string.Equals(Encoding.Unicode.GetString(buffer, 0, (int)length).TrimEnd('\0'), expectedName, StringComparison.OrdinalIgnoreCase))
++                    {
++                        continue;
++                    }
++
++                    if (selected is not null)
++                    {
++                        throw new ProtocolViolationException("Multiple libusb-win32 handles refer to the selected physical device.");
++                    }
++
++                    var version = MakeRequest();
++                    _ = await candidate.IoControlAsync(GetVersion, version, version, cancellationToken: cancellationToken);
++                    if (BinaryPrimitives.ReadUInt32LittleEndian(version.AsSpan(4)) != 1
++                        || BinaryPrimitives.ReadUInt32LittleEndian(version.AsSpan(8)) < 4)
++                    {
++                        throw new NotSupportedException("The USB capture requires libusb-win32 1.4 or newer.");
++                    }
++                    selected = candidate;
++                    candidate = null;
++                }
++                catch (Win32Exception ex) when ((WIN32_ERROR)ex.NativeErrorCode is WIN32_ERROR.ERROR_FILE_NOT_FOUND
++                    or WIN32_ERROR.ERROR_PATH_NOT_FOUND or WIN32_ERROR.ERROR_ACCESS_DENIED
++                    or WIN32_ERROR.ERROR_NOT_SUPPORTED or WIN32_ERROR.ERROR_INVALID_FUNCTION) { }
++                finally
++                {
++                    candidate?.Dispose();
++                }
++            }
++            var result = selected ?? throw new FileNotFoundException("The selected USB device has no usable libusb-win32 filter.");
++            selected = null;
++            return result;
++        }
++        finally
++        {
++            selected?.Dispose();
++        }
++    }
++
++    public static bool ChangesDeviceState(USB_DEFAULT_PIPE_SETUP_PACKET setup)
++        => (setup.bmRequestType.B, setup.bRequest) is (0, 9) or (1, 11) or (2, 1) or (0x23, 3);
++
++    public Task<uint> ControlAsync(USB_DEFAULT_PIPE_SETUP_PACKET setup, bool inbound, byte[] payload, CancellationToken cancellationToken)
++    {
++        var type = setup.bmRequestType.B;
++        var value = setup.wValue.W;
++        var index = setup.wIndex.W;
++        if (setup.wLength != payload.Length || (payload.Length != 0 && inbound != ((type & 0x80) != 0)))
++        {
++            throw new ProtocolViolationException("The USB control setup and transfer buffer disagree.");
++        }
++        return (type, setup.bRequest) switch
++        {
++            (0, 9) when payload.Length == 0 => ioctl(SetConfiguration, MakeRequest(value), null, cancellationToken),
++            (0x80, 8) when payload.Length == 1 => ioctl(GetConfiguration, MakeRequest(), payload, cancellationToken),
++            (1, 11) when payload.Length == 0 => ioctl(SetInterface, MakeRequest(index, value), null, cancellationToken),
++            (0x81, 10) when payload.Length == 1 => ioctl(GetInterface, MakeRequest(index), payload, cancellationToken),
++            (2, 1) when value == 0 && payload.Length == 0 => ioctl(ResetEndpoint, MakeRequest(index), null, cancellationToken),
++            (0x23, 3) when value == 4 && payload.Length == 0 => ioctl(ResetDevice, MakeRequest(), null, cancellationToken),
++            _ => GenericControlAsync(setup, payload, cancellationToken),
++        };
++    }
++
++    Task<uint> GenericControlAsync(USB_DEFAULT_PIPE_SETUP_PACKET setup, byte[] payload, CancellationToken cancellationToken)
++    {
++        var request = MakeRequest();
++        Tools.StructToBytes(setup, request.AsSpan(4));
++        // A request with no data stage uses the driver's write path, which
++        // permits an empty buffer and preserves the complete setup packet.
++        var read = payload.Length != 0 && (setup.bmRequestType.B & 0x80) != 0;
++        return ioctl(read ? ControlIn : ControlOut, request, payload, cancellationToken);
++    }
++
++    public Task<uint> TransferAsync(byte endpoint, uint flags, byte[] payload, CancellationToken cancellationToken)
++    {
++        var inbound = (endpoint & 0x80) != 0;
++        if ((inbound && payload.Length == 0) || (flags & 0x40) != 0)
++        {
++            throw new NotSupportedException("Use a standalone zero-length OUT to transmit a USB zero-length packet.");
++        }
++        var request = MakeRequest(endpoint);
++        BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(16), flags & 1u);
++        return ioctl(inbound ? BulkIn : BulkOut, request, payload, cancellationToken);
++    }
++
++    public Task<uint> AbortAsync(byte endpoint, CancellationToken cancellationToken)
++        => ioctl(AbortEndpoint, MakeRequest(endpoint), null, cancellationToken);
++}
+diff --git a/Usbipd/NativeMethods.txt b/Usbipd/NativeMethods.txt
+index 7cc414c3875e2a713cae80a965751b652096d1ee..8715098d9b42656be8989085c7ff8b88a445d221 100644
+--- a/Usbipd/NativeMethods.txt
++++ b/Usbipd/NativeMethods.txt
+@@ -28,6 +28,7 @@ CM_SETUP_DEVNODE_READY
+ MAX_PATH
+ 
+ AdjustTokenPrivileges
++CancelIoEx
+ CreateFile
+ CreateService
+ DeviceIoControl
+@@ -62,7 +63,9 @@ DEVPKEY_Device_HardwareIds
+ DEVPKEY_Device_InstanceId
+ DEVPKEY_Device_IsPresent
+ DEVPKEY_Device_LocationInfo
++DEVPKEY_Device_LocationPaths
+ DEVPKEY_Device_MatchingDeviceId
++DEVPKEY_Device_PDOName
+ DEVPKEY_Device_Parent
+ DEVPKEY_Device_ProblemCode
+ DEVPKEY_NAME
+@@ -97,6 +100,7 @@ BMREQUEST_TO_ENDPOINT
+ BMREQUEST_TO_INTERFACE
+ 
+ USB_REQUEST_CLEAR_FEATURE
++USB_REQUEST_SET_FEATURE
+ USB_REQUEST_GET_DESCRIPTOR
+ USB_REQUEST_SET_CONFIGURATION
+ USB_REQUEST_SET_INTERFACE
+diff --git a/Usbipd/ReimsPortCapture.cs b/Usbipd/ReimsPortCapture.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c14c606967eb16b992ce9f5dd802aa76451023f
+--- /dev/null
++++ b/Usbipd/ReimsPortCapture.cs
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++using System.Diagnostics;
++using System.Globalization;
++using Usbipd.Automation;
++
++namespace Usbipd;
++
++/// <summary>
++/// One explicitly selected USB connector, with a stable logical USB/IP bus ID
++/// and a set of allowed device identities for independently enumerated modes.
++/// </summary>
++sealed class ReimsPortCapture(BusId busId, string locationPath, HashSet<VidPid> deviceIds, bool descriptorOnly,
++    int maxConfigurations, int? ownerProcessId, bool useLibUsbWin32)
++{
++    const int LegacyConfigurationLimit = 4;
++
++    public BusId BusId { get; } = busId;
++    public bool DescriptorOnly { get; } = descriptorOnly;
++    public int? OwnerProcessId { get; } = ownerProcessId;
++    public bool UsesLibUsbWin32 { get; } = useLibUsbWin32;
++    public bool IsAttached => Volatile.Read(ref Attached) != 0;
++
++    int Attached;
++    long LastDetach;
++
++    public static ReimsPortCapture? FromConfiguration(IConfiguration config, bool loopbackOnly)
++    {
++        var busIdText = config["usbipd:ReimsPort"];
++        var path = config["usbipd:ReimsLocationPath"];
++        var ids = config["usbipd:ReimsDeviceIds"];
++        var descriptorSetting = config["usbipd:ReimsDescriptorOnly"];
++        var maxSetting = config["usbipd:ReimsMaxConfigurations"];
++        var ownerSetting = config["usbipd:ReimsOwnerPid"];
++        var backend = config["usbipd:ReimsBackend"];
++        if (backend is not (null or "vboxusb" or "libusb-win32"))
++        {
++            throw new ArgumentException("ReimsBackend must be vboxusb or libusb-win32.");
++        }
++        var useLibUsbWin32 = backend == "libusb-win32";
++        var descriptorOnly = false;
++        if (descriptorSetting is not null && !bool.TryParse(descriptorSetting, out descriptorOnly))
++        {
++            throw new ArgumentException("ReimsDescriptorOnly must be true or false.");
++        }
++        if (busIdText is null && path is null && ids is null && !descriptorOnly
++            && maxSetting is null && ownerSetting is null && backend is null)
++        {
++            return null;
++        }
++        if (!loopbackOnly || busIdText is null || !BusId.TryParse(busIdText, out var busId) || busId.IsIncompatibleHub
++            || string.IsNullOrWhiteSpace(path) || !path.Contains("#USBROOT(", StringComparison.OrdinalIgnoreCase)
++            || !path.Contains("#USB(", StringComparison.OrdinalIgnoreCase) || ids is null)
++        {
++            throw new ArgumentException("Reims capture requires a loopback listener, a USB/IP port, a Windows USB location path, and allowed device IDs.");
++        }
++        int configuredMaximum = useLibUsbWin32 ? byte.MaxValue : LegacyConfigurationLimit;
++        if (maxSetting is not null && (!int.TryParse(maxSetting, NumberStyles.None, CultureInfo.InvariantCulture, out configuredMaximum)
++            || configuredMaximum is < 1 or > byte.MaxValue))
++        {
++            throw new ArgumentException("ReimsMaxConfigurations must be between 1 and 255.");
++        }
++        int? ownerProcessId = null;
++        if (ownerSetting is not null)
++        {
++            if (!int.TryParse(ownerSetting, NumberStyles.None, CultureInfo.InvariantCulture, out var pid)
++                || pid <= 0 || pid == Environment.ProcessId)
++            {
++                throw new ArgumentException("ReimsOwnerPid must identify a separate local process.");
++            }
++            ownerProcessId = pid;
++        }
++        var deviceIds = new HashSet<VidPid>();
++        foreach (var value in ids.Split(',', StringSplitOptions.TrimEntries))
++        {
++            if (!VidPid.TryParse(value, out var id) || id.Vid == 0 || id.Pid == 0)
++            {
++                throw new ArgumentException("ReimsDeviceIds must contain comma-separated VID:PID values.");
++            }
++            _ = deviceIds.Add(id);
++        }
++        var maxConfigurations = Math.Min(configuredMaximum, descriptorOnly && !useLibUsbWin32 ? LegacyConfigurationLimit : byte.MaxValue);
++        return new(busId, path, deviceIds, descriptorOnly, maxConfigurations, ownerProcessId, useLibUsbWin32);
++    }
++
++    // Use a four-configuration maximum with the older signed VBoxUSB driver.
++    public bool AllowsDescriptorCount(byte count) => count > 0 && count <= maxConfigurations;
++
++    // Standard control reads only, with the IN direction and recipient encoded in bmRequestType.
++    public static bool AllowsDescriptorRead(byte requestType, byte request)
++        => (requestType == 0x80 && request is 0 or 6 or 8)
++            || (requestType == 0x81 && request is 0 or 10)
++            || (requestType == 0x82 && request == 0);
++
++    public bool Allows(VidPid identity, IEnumerable<string> locationPaths)
++        => deviceIds.Contains(identity) && locationPaths.Contains(locationPath, StringComparer.OrdinalIgnoreCase);
++
++    public bool Matches(WindowsDevice device, VidPid identity)
++        => device.IsPresent && Allows(identity, device.LocationPaths);
++
++    public Device? Select(IEnumerable<Device> devices, Func<string, string[]> getPresentLocationPaths)
++    {
++        var matches = devices.Where(device => device.BusId is { IsIncompatibleHub: false }
++            && deviceIds.Contains(device.HardwareId)
++            && getPresentLocationPaths(device.InstanceId).Contains(locationPath, StringComparer.OrdinalIgnoreCase)).Take(2).ToArray();
++        return matches.Length == 1 ? matches[0] : null;
++    }
++
++    public bool TryAcquire() => Interlocked.CompareExchange(ref Attached, 1, 0) == 0;
++
++    public void Release() => Volatile.Write(ref Attached, 0);
++
++    public void RecordDetach() => Volatile.Write(ref LastDetach, Stopwatch.GetTimestamp());
++
++    public TimeSpan? SinceLastDetach
++        => Volatile.Read(ref LastDetach) is var ticks && ticks != 0 ? Stopwatch.GetElapsedTime(ticks) : null;
++}
+diff --git a/Usbipd/Server.cs b/Usbipd/Server.cs
+index daa0530aef64d130087bd9b922b9205ac4521d3d..553065da635cc95555bd00bc1aa1be754409acbf 100644
+--- a/Usbipd/Server.cs
++++ b/Usbipd/Server.cs
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
++using System.Diagnostics;
+ using System.Net;
+ using System.Net.Sockets;
+ using Windows.Win32;
+@@ -15,26 +16,38 @@ sealed partial class Server : BackgroundService
+ {
+     public const string SingletonMutexName = @"Global\usbipd-{A8256F62-728F-49B0-82BB-E5E48F83D28F}";
+ 
+-    public Server(ILogger<Server> logger, IConfiguration config, IServiceScopeFactory serviceScopeFactory, PcapNg _)
++    public Server(ILogger<Server> logger, IConfiguration config, IServiceScopeFactory serviceScopeFactory,
++        IHostApplicationLifetime applicationLifetime, PcapNg _)
+     {
+         Logger = logger;
+         Configuration = config;
+         ServiceScopeFactory = serviceScopeFactory;
++        ApplicationLifetime = applicationLifetime;
+         if (!ushort.TryParse(Configuration["usbipd:Port"], out var port))
+         {
+             port = USBIP_PORT;
+         }
++        var loopbackOnly = true;
++        var listenSetting = Configuration["usbipd:LoopbackOnly"];
++        if (listenSetting is not null && !bool.TryParse(listenSetting, out loopbackOnly))
++        {
++            throw new ArgumentException("usbipd:LoopbackOnly must be true or false");
++        }
++        ReimsCapture = ReimsPortCapture.FromConfiguration(Configuration, loopbackOnly);
+         if (Logger.IsEnabled(LogLevel.Debug))
+         {
+             Logger.Debug($"usbipd:Port = {port}");
++            Logger.Debug($"usbipd:LoopbackOnly = {loopbackOnly}");
+         }
+-        TcpListener = TcpListener.Create(port);
++        TcpListener = loopbackOnly ? new(IPAddress.Loopback, port) : TcpListener.Create(port);
+     }
+ 
+     readonly ILogger Logger;
+     readonly IConfiguration Configuration;
+     readonly IServiceScopeFactory ServiceScopeFactory;
++    readonly IHostApplicationLifetime ApplicationLifetime;
+     readonly TcpListener TcpListener;
++    readonly ReimsPortCapture? ReimsCapture;
+ 
+     public override void Dispose()
+     {
+@@ -81,11 +94,72 @@ sealed partial class Server : BackgroundService
+     }
+ 
+     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
++    {
++        if (ReimsCapture?.OwnerProcessId is not int pid)
++        {
++            await ServeAsync(stoppingToken);
++            return;
++        }
++
++        using var watchCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
++        var watch = StopAfterOwnerExitsAsync(pid, watchCancellation.Token);
++        try
++        {
++            if (watch.IsCompleted)
++            {
++                return;
++            }
++            await ServeAsync(stoppingToken);
++        }
++        finally
++        {
++            await watchCancellation.CancelAsync();
++            await watch;
++        }
++    }
++
++    async Task StopAfterOwnerExitsAsync(int pid, CancellationToken cancellationToken)
++    {
++        try
++        {
++            using var owner = Process.GetProcessById(pid);
++            await owner.WaitForExitAsync(cancellationToken);
++        }
++        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
++        {
++            // The server was shut down before its owner exited.
++        }
++        finally
++        {
++            if (!cancellationToken.IsCancellationRequested)
++            {
++                ApplicationLifetime.StopApplication();
++            }
++        }
++    }
++
++    public override async Task StopAsync(CancellationToken cancellationToken)
++    {
++        await base.StopAsync(cancellationToken);
++        if (ReimsCapture is { } capture)
++        {
++            var drain = Stopwatch.StartNew();
++            while (capture.IsAttached && drain.Elapsed < TimeSpan.FromSeconds(4) && !cancellationToken.IsCancellationRequested)
++            {
++                await Task.Delay(80, cancellationToken);
++            }
++        }
++    }
++
++    async Task ServeAsync(CancellationToken stoppingToken)
+     {
+         Logger.Debug(ThisAssembly.AssemblyInformationalVersion);
+ 
+-        // Cleanup any left-overs in case the previous instance crashed.
+-        _ = UsbipdRegistry.Instance.SetAllDevicesAsDetached();
++        if (ReimsCapture is null)
++        {
++            // Cleanup any left-overs in case the previous regular instance crashed.
++            _ = UsbipdRegistry.Instance.SetAllDevicesAsDetached();
++        }
+ 
+         // Non-interactive services have this disabled by default.
+         // We require it so the ConfigurationManager can change the driver.
+@@ -127,6 +201,7 @@ sealed partial class Server : BackgroundService
+                     var clientContext = serviceScope.ServiceProvider.GetRequiredService<ClientContext>();
+                     clientContext.TcpClient = tcpClient;
+                     clientContext.ClientAddress = clientAddress;
++                    clientContext.ReimsCapture = ReimsCapture;
+                     var connectedClient = serviceScope.ServiceProvider.GetRequiredService<ConnectedClient>();
+                     await connectedClient.RunAsync(stoppingToken);
+                 }
+diff --git a/Usbipd/VBoxUsb.cs b/Usbipd/VBoxUsb.cs
+index 67361dbbe5bffa02f1ed3886cfc1d00bf9502bcc..658affe0c6d0e875890ea58b640405fead60e758 100644
+--- a/Usbipd/VBoxUsb.cs
++++ b/Usbipd/VBoxUsb.cs
+@@ -14,12 +14,17 @@ namespace Usbipd;
+ 
+ static class VBoxUsb
+ {
+-    static async Task<(WindowsDevice vboxDevice, DeviceFile deviceInterfaceFile)> ClaimDeviceOnce(BusId busId)
++    static async Task<(WindowsDevice vboxDevice, DeviceFile deviceInterfaceFile)> ClaimDeviceOnce(BusId busId,
++        Func<WindowsDevice, Task>? validateDevice)
+     {
+         var device = WindowsDevice.GetAll(GUID_CLASS_VBOXUSB).FirstOrDefault(di => di.BusId == busId) ?? throw new FileNotFoundException();
+         var file = device.OpenVBoxInterface();
+         try
+         {
++            if (validateDevice is not null)
++            {
++                await validateDevice(device);
++            }
+             {
+                 var output = new byte[Unsafe.SizeOf<UsbSupVersion>()];
+                 _ = await file.IoControlAsync(SUPUSB_IOCTL.GET_VERSION, null, output);
+@@ -47,16 +52,15 @@ static class VBoxUsb
+                 }
+             }
+ 
+-            try
++            if (validateDevice is null)
+             {
+-                // We act as a "class installer" for USBIP devices. Override the FriendlyName so
+-                // Windows device manager shows a nice descriptive name instead of the confusing
+-                // "VBoxUSB".
+-
+-                // Best effort, not really a problem if this fails.
+-                _ = device.SetFriendlyName();
++                try
++                {
++                    // We act as a "class installer" for ordinarily shared USBIP devices.
++                    _ = device.SetFriendlyName();
++                }
++                catch (Win32Exception) { }
+             }
+-            catch (Win32Exception) { }
+ 
+             var result = file;
+             file = null!;
+@@ -69,15 +73,17 @@ static class VBoxUsb
+         throw new FileNotFoundException();
+     }
+ 
+-    public static async Task<(WindowsDevice vboxDevice, DeviceFile deviceInterfaceFile)> ClaimDevice(BusId busId)
++    public static async Task<(WindowsDevice vboxDevice, DeviceFile deviceInterfaceFile)> ClaimDevice(BusId busId,
++        Func<WindowsDevice, Task>? validateDevice, CancellationToken cancellationToken)
+     {
+         var sw = new Stopwatch();
+         sw.Start();
+         while (true)
+         {
++            cancellationToken.ThrowIfCancellationRequested();
+             try
+             {
+-                return await ClaimDeviceOnce(busId);
++                return await ClaimDeviceOnce(busId, validateDevice);
+             }
+             catch (FileNotFoundException)
+             {
+@@ -85,7 +91,7 @@ static class VBoxUsb
+                 {
+                     throw;
+                 }
+-                await Task.Delay(100);
++                await Task.Delay(100, cancellationToken);
+             }
+         }
+     }
+diff --git a/Usbipd/WindowsDevice.cs b/Usbipd/WindowsDevice.cs
+index cf24c03d42d7d9d2c1538b58637f629ab86af2f3..4c445aef9c032f11119a8acd86df769501225410 100644
+--- a/Usbipd/WindowsDevice.cs
++++ b/Usbipd/WindowsDevice.cs
+@@ -103,6 +103,15 @@ sealed partial class WindowsDevice : IEquatable<WindowsDevice>
+     /// </summary>
+     public bool IsPresent => TryGetProperty(Node, PInvoke.DEVPKEY_Device_IsPresent, out bool isPresent) && isPresent;
+ 
++    public string[] LocationPaths
++        => TryGetProperty(Node, PInvoke.DEVPKEY_Device_LocationPaths, out string[] paths) ? paths : [];
++
++    public string? PhysicalDeviceObjectName
++        => TryGetProperty(Node, PInvoke.DEVPKEY_Device_PDOName, out string name) ? name : null;
++
++    public static string[] GetPresentLocationPaths(string instanceId)
++        => TryCreate(instanceId, out var device) && device.IsPresent ? device.LocationPaths : [];
++
+     /// <summary>
+     /// true if the device is currently present (plugged in), but disabled in Device Manager.
+     /// </summary>

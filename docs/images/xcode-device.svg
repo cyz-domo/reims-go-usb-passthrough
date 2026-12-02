@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 302" width="820" height="302" role="img" aria-labelledby="title description">
+  <title id="title">用 Xcode 查看 USB 真机</title>
+  <desc id="description">在 Xcode 的 Window 菜单打开 Devices and Simulators，然后在 Devices 栏中选中 iPhone。</desc>
+  <defs>
+    <marker id="tip" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto">
+      <path d="M0 0L9 5L0 10Z" fill="#c02635"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="820" height="302" rx="16" fill="#f1f6fb"/>
+  <g font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+    <rect x="21" y="21" width="778" height="258" rx="9" fill="#fff" stroke="#cfd7e0"/>
+    <rect x="31" y="31" width="758" height="39" rx="9" fill="#eaf0f7" stroke="none"/>
+    <text x="51" y="56" font-size="14" fill="#182230" font-weight="650">Xcode</text>
+    <text x="133" y="56" font-size="14" fill="#0969da" font-weight="650">Window</text>
+    <rect x="48" y="92" width="288" height="138" rx="9" fill="#f7f9fc" stroke="#dae3ed"/>
+    <text x="64" y="120" font-size="14" fill="#485a6d" font-weight="650">Window 菜单</text>
+    <rect x="59" y="143" width="261" height="36" rx="9" fill="#e1eeff" stroke="none"/>
+    <text x="70" y="166" font-size="14" fill="#0969da" font-weight="650">Devices and Simulators</text>
+    <rect x="378" y="92" width="394" height="145" rx="9" fill="#f7f9fc" stroke="#dae3ed"/>
+    <text x="394" y="120" font-size="15" fill="#182230" font-weight="650">Devices</text>
+    <rect x="390" y="144" width="364" height="39" rx="9" fill="#e1eeff" stroke="none"/>
+    <text x="407" y="168" font-size="15" fill="#182230" font-weight="650">iPhone X</text>
+    <text x="569" y="168" font-size="13" fill="#0969da" font-weight="650">USB</text>
+    <path d="M326 159 H383" fill="none" stroke="#c02635" stroke-width="2.5" marker-end="url(#tip)"/>
+    <text x="433" y="211" font-size="15" fill="#9d1c2b" font-weight="650">选中实物 iPhone</text>
+    <path d="M562 205 L517 181" fill="none" stroke="#c02635" stroke-width="2.5" marker-end="url(#tip)"/>
+  </g>
+</svg>

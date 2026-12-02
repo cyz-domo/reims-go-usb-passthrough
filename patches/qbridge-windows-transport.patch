@@ -1,0 +1,512 @@
+diff --git a/qemu/hw/usb/dev-usbip.c b/qemu/hw/usb/dev-usbip.c
+index 9f9fd0d..0379ea4 100644
+--- a/qemu/hw/usb/dev-usbip.c
++++ b/qemu/hw/usb/dev-usbip.c
+@@ -23,6 +23,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(USBIPDevice, USB_IP_DEVICE)
+ 
+ #define USBIP_URB_SHORT_NOT_OK 0x00000001u
+ #define USBIP_URB_ISO_ASAP     0x00000002u
++#define USBIP_HUB_PORT_OUT     (USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_OTHER)
++#define USBIP_PORT_FEAT_RESET  4
+ #define USBIP_ISO_URBS         16
+ #define USBIP_ISO_FRAMES       32
+ #define USBIP_UVC_MAX_PAYLOAD  1020u
+@@ -43,6 +45,7 @@ struct USBIPDevice {
+     bool allow_remote;
+     bool reconnect;
+     bool wait;
++    bool guest_reset;
+ 
+     qb_session *session;
+     QemuMutex lock;
+@@ -50,6 +53,7 @@ struct USBIPDevice {
+     QEMUBH *connection_bh;
+     bool closing;
+     bool remote_connected;
++    bool reenumerate;
+     qb_result connection_reason;
+     uint64_t iso_completion_serial;
+     uint8_t interval[2][USB_MAX_ENDPOINTS + 1];
+@@ -67,6 +71,8 @@ struct USBIPRequest {
+     int value;
+     int index;
+     bool control;
++    bool port_reset;
++    size_t bulk_chunk_size;
+     bool iso_prefetch;
+     bool completed;
+     uint32_t iso_next;
+@@ -118,7 +124,8 @@ static void usb_ip_quirk_uvc_payload(USBIPRequest *r)
+      * VS_PROBE/VS_COMMIT payload advertised to the guest so Windows selects
+      * the single-transaction 1020-byte alternate setting instead.
+      */
+-    if (!r->control || r->transfer.direction != QB_DIR_IN ||
++    if (!r->owner->uvc_safe_frame || !r->control ||
++        r->transfer.direction != QB_DIR_IN ||
+         (r->request >> 8) != 0xa1 ||
+         (r->request & 0xff) < 0x81 || (r->request & 0xff) > 0x87 ||
+         (r->value >> 8) < 1 || (r->value >> 8) > 2 ||
+@@ -185,10 +192,11 @@ static void usb_ip_quirk_uvc_control_out(USBIPRequest *r)
+ static const uint8_t *usb_ip_find_config(USBIPDevice *s, uint8_t value,
+                                          size_t *length)
+ {
+-    const qb_device_info *device = qb_session_device(s->session);
++    const qb_descriptor_cache *cache = qb_session_descriptors(s->session);
++    uint8_t count = cache && cache->device_length >= 18 ? cache->device[17] : 0;
+     uint8_t i;
+ 
+-    for (i = 0; device && i < device->num_configurations; ++i) {
++    for (i = 0; i < count; ++i) {
+         const uint8_t *data;
+         size_t size;
+ 
+@@ -201,59 +209,6 @@ static const uint8_t *usb_ip_find_config(USBIPDevice *s, uint8_t value,
+     return NULL;
+ }
+ 
+-static bool usb_ip_string_descriptor(const qb_descriptor_cache *cache,
+-                                     uint8_t index, uint8_t *data,
+-                                     size_t requested, size_t *actual)
+-{
+-    const char *text = NULL;
+-    gunichar2 *utf16;
+-    glong units = 0;
+-    size_t total;
+-    size_t i;
+-
+-    if (index == 0) {
+-        static const uint8_t languages[] = {
+-            4, USB_DT_STRING, 0x09, 0x04
+-        };
+-
+-        *actual = MIN(requested, sizeof(languages));
+-        memcpy(data, languages, *actual);
+-        return true;
+-    }
+-    if (!cache->device || cache->device_length < 17) {
+-        return false;
+-    }
+-    if (index == cache->device[14]) {
+-        text = cache->manufacturer;
+-    } else if (index == cache->device[15]) {
+-        text = cache->product;
+-    } else if (index == cache->device[16]) {
+-        text = cache->serial;
+-    } else {
+-        return false;
+-    }
+-
+-    utf16 = g_utf8_to_utf16(text ? text : "", -1, NULL, &units, NULL);
+-    if (!utf16) {
+-        units = 0;
+-    }
+-    units = MIN(units, 126);
+-    total = 2 + (size_t)units * 2;
+-    if (requested > 0) {
+-        data[0] = total;
+-    }
+-    if (requested > 1) {
+-        data[1] = USB_DT_STRING;
+-    }
+-    for (i = 0; i < (size_t)units && 2 + i * 2 + 1 < requested; ++i) {
+-        data[2 + i * 2] = utf16[i] & 0xff;
+-        data[3 + i * 2] = utf16[i] >> 8;
+-    }
+-    g_free(utf16);
+-    *actual = MIN(requested, total);
+-    return true;
+-}
+-
+ static void usb_ip_update_endpoints(USBIPDevice *s)
+ {
+     USBDevice *dev = USB_DEVICE(s);
+@@ -365,6 +320,64 @@ static void usb_ip_apply_control_state(USBIPRequest *r)
+     }
+ }
+ 
++/* usbipd-win exports its Windows device instance ID in the USB/IP path.
++ * Select the limit using the speed reported by the exporter.
++ */
++static size_t usb_ip_bulk_read_size(const qb_device_info *info,
++                                    const USBPacket *packet, size_t length)
++{
++    size_t limit;
++
++    if (!info || g_ascii_strncasecmp(info->path, "USB\\", 4) ||
++        packet->ep->pipeline || packet->stream ||
++        packet->ep->max_packet_size <= 0) {
++        return length;
++    }
++    switch (info->speed) {
++    case QB_SPEED_FULL:
++    case QB_SPEED_HIGH:
++        limit = 4u * 1024 * 1024;
++        break;
++    case QB_SPEED_SUPER:
++    case QB_SPEED_SUPER_PLUS:
++        limit = 32u * 1024 * 1024;
++        break;
++    default:
++        return length;
++    }
++    /* An intermediate chunk must end on a full packet boundary. */
++    return length > limit ? limit - limit % packet->ep->max_packet_size : length;
++}
++
++static bool usb_ip_continue_bulk_read(USBIPRequest *r, USBPacket *packet)
++{
++    USBIPDevice *s = r->owner;
++    size_t actual = r->completion.actual_length;
++    size_t remaining;
++
++    packet->status = usb_ip_status(r->completion.status);
++    if (actual) {
++        usb_packet_copy(packet, r->buffer, actual);
++    }
++    remaining = usb_packet_size(packet) - packet->actual_length;
++    if (packet->status == USB_RET_SUCCESS &&
++        actual == r->transfer.length && remaining) {
++        qb_result result;
++
++        r->transfer.length = MIN(r->bulk_chunk_size, remaining);
++        qemu_mutex_lock(&s->lock);
++        r->completed = false;
++        qemu_mutex_unlock(&s->lock);
++        result = qb_session_submit(s->session, &r->transfer, &r->id);
++        if (result == QB_OK) {
++            packet->status = USB_RET_ASYNC;
++            return true;
++        }
++        packet->status = usb_ip_status(result);
++    }
++    return false;
++}
++
+ static void usb_ip_request_bh(void *opaque)
+ {
+     USBIPRequest *r = opaque;
+@@ -374,10 +387,21 @@ static void usb_ip_request_bh(void *opaque)
+ 
+     qemu_mutex_lock(&s->lock);
+     packet = r->packet;
++    qemu_mutex_unlock(&s->lock);
++
++    if (packet && r->bulk_chunk_size && usb_ip_continue_bulk_read(r, packet)) {
++        return;
++    }
++    qemu_mutex_lock(&s->lock);
+     QTAILQ_REMOVE(&s->requests, r, next);
+     qemu_mutex_unlock(&s->lock);
+ 
+-    if (packet) {
++    if (r->port_reset) {
++        info_report("usb-ip %s: physical port reset completion status=%d",
++                    s->busid, r->completion.status);
++    } else if (packet && r->bulk_chunk_size) {
++        usb_packet_complete(dev, packet);
++    } else if (packet) {
+         usb_ip_quirk_uvc_payload(r);
+         packet->status = usb_ip_status(r->completion.status);
+         packet->actual_length = 0;
+@@ -429,24 +453,36 @@ static void usb_ip_connection_bh(void *opaque)
+     USBIPDevice *s = opaque;
+     USBDevice *dev = USB_DEVICE(s);
+     bool connected;
++    bool reenumerate;
+     Error *local_err = NULL;
+ 
+     qemu_mutex_lock(&s->lock);
+     connected = s->remote_connected;
++    reenumerate = s->reenumerate;
++    s->reenumerate = false;
+     qemu_mutex_unlock(&s->lock);
+     if (s->closing) {
+         return;
+     }
+-    if (!connected && dev->attached) {
++    if (dev->attached && (!connected || reenumerate)) {
+         usb_device_detach(dev);
+-    } else if (connected && !dev->attached) {
++        info_report("usb-ip %s: detached from the guest", s->busid);
++    }
++    if (connected && !dev->attached) {
+         const qb_device_info *info = qb_session_device(s->session);
+         dev->speed = usb_ip_speed(info->speed);
+         dev->speedmask = 1 << dev->speed;
++        dev->addr = 0;
++        dev->configuration = 0;
++        dev->ninterfaces = 0;
++        memset(dev->altsetting, 0, sizeof(dev->altsetting));
+         usb_ip_update_endpoints(s);
+         usb_device_attach(dev, &local_err);
+         if (local_err) {
+             error_report_err(local_err);
++        } else {
++            info_report("usb-ip %s: guest attached %04x:%04x",
++                        s->busid, info->vendor_id, info->product_id);
+         }
+     }
+ }
+@@ -460,6 +496,7 @@ static void usb_ip_connection(qb_session *session, int connected,
+     if (!s->session) {
+         s->session = session;
+     }
++    s->reenumerate |= s->remote_connected && !connected;
+     s->remote_connected = connected;
+     s->connection_reason = reason;
+     if (!s->closing) {
+@@ -488,19 +525,28 @@ static USBIPRequest *usb_ip_request_new(USBIPDevice *s, USBPacket *packet,
+     return r;
+ }
+ 
+-static void usb_ip_submit(USBIPRequest *r, USBPacket *packet)
++static void usb_ip_submit(USBIPRequest *r)
+ {
+     qb_result result = qb_session_submit(r->owner->session, &r->transfer,
+                                          &r->id);
++    USBPacket *packet = r->packet;
++
+     if (result == QB_OK) {
+-        packet->status = USB_RET_ASYNC;
++        if (packet) {
++            packet->status = USB_RET_ASYNC;
++        }
+         return;
+     }
+     qemu_mutex_lock(&r->owner->lock);
+     QTAILQ_REMOVE(&r->owner->requests, r, next);
+     qemu_mutex_unlock(&r->owner->lock);
+-    packet->status = result == QB_E_DISCONNECTED ? USB_RET_NODEV
+-                                                  : USB_RET_IOERROR;
++    if (packet) {
++        packet->status = result == QB_E_DISCONNECTED ? USB_RET_NODEV
++                                                      : USB_RET_IOERROR;
++    } else if (r->port_reset) {
++        warn_report("usb-ip %s: physical port reset submit failed: %s",
++                    r->owner->busid, qb_result_string(result));
++    }
+     qemu_bh_delete(r->bh);
+     g_free(r->buffer);
+     g_free(r);
+@@ -626,56 +672,15 @@ static void usb_ip_handle_control(USBDevice *dev, USBPacket *packet,
+         packet->status = USB_RET_SUCCESS;
+         return;
+     }
+-    if (request == (DeviceRequest | USB_REQ_GET_DESCRIPTOR)) {
+-        const qb_descriptor_cache *cache = qb_session_descriptors(s->session);
+-        const uint8_t type = value >> 8;
+-        const uint8_t descriptor_index = value & 0xff;
+-        const uint8_t *descriptor = NULL;
+-        size_t descriptor_length = 0;
+-
+-        if (type == USB_DT_DEVICE && descriptor_index == 0) {
+-            descriptor = cache->device;
+-            descriptor_length = cache->device_length;
+-        } else if (type == USB_DT_CONFIG &&
+-                   qb_session_configuration(s->session, descriptor_index,
+-                                            &descriptor,
+-                                            &descriptor_length) != QB_OK) {
+-            descriptor = NULL;
+-            descriptor_length = 0;
+-        } else if (type == USB_DT_BOS && descriptor_index == 0) {
+-            /*
+-             * The physical webcam advertises bcdUSB 2.01.  Windows therefore
+-             * requests the USB 2.0 Extension capability before completing
+-             * enumeration, but usbipd-win stalls the physical BOS request.
+-             */
+-            static const uint8_t bos[] = {
+-                5, USB_DT_BOS, 12, 0, 1,
+-                7, USB_DT_DEVICE_CAPABILITY, 2, 2, 0, 0, 0
+-            };
+-            descriptor = bos;
+-            descriptor_length = sizeof(bos);
+-        } else if (type == USB_DT_STRING &&
+-                   usb_ip_string_descriptor(cache, descriptor_index, data,
+-                                            length, &descriptor_length)) {
+-            packet->actual_length = descriptor_length;
+-            packet->status = USB_RET_SUCCESS;
+-            return;
+-        }
+-        if (descriptor) {
+-            packet->actual_length = MIN((size_t)length, descriptor_length);
+-            memcpy(data, descriptor, packet->actual_length);
+-            packet->status = USB_RET_SUCCESS;
+-            return;
+-        }
+-    }
+     r = usb_ip_request_new(s, packet, length, true);
+     r->request = request;
+     r->value = value;
+     r->index = index;
+     r->control_data = data;
+     r->transfer.type = QB_TRANSFER_CONTROL;
+-    r->transfer.direction = (request & USB_DIR_IN) ? QB_DIR_IN : QB_DIR_OUT;
+     r->transfer.setup[0] = request >> 8;
++    r->transfer.direction = (r->transfer.setup[0] & USB_DIR_IN)
++                          ? QB_DIR_IN : QB_DIR_OUT;
+     r->transfer.setup[1] = request;
+     r->transfer.setup[2] = value;
+     r->transfer.setup[3] = value >> 8;
+@@ -687,7 +692,7 @@ static void usb_ip_handle_control(USBDevice *dev, USBPacket *packet,
+         memcpy(r->buffer, data, length);
+         usb_ip_quirk_uvc_control_out(r);
+     }
+-    usb_ip_submit(r, packet);
++    usb_ip_submit(r);
+ }
+ 
+ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
+@@ -697,6 +702,7 @@ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
+     const size_t length = usb_packet_size(packet);
+     const int type = usb_ep_get_type(dev, packet->pid, packet->ep->nr);
+     const unsigned dir = packet->pid == USB_TOKEN_IN ? 1 : 0;
++    size_t submit_size = length;
+ 
+     if (!s->session || !qb_session_connected(s->session)) {
+         packet->status = USB_RET_NODEV;
+@@ -717,14 +723,20 @@ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
+     if (type == USB_ENDPOINT_XFER_ISOC) {
+         /*
+          * QEMU host controllers require isochronous packets to complete
+-         * synchronously.  This device currently only redirects capture
+-         * endpoints; do not return ASYNC for an unexpected playback stream.
++         * synchronously. The backend has no isochronous OUT queue.
+          */
+-        packet->status = USB_RET_SUCCESS;
+-        packet->actual_length = length;
++        packet->status = USB_RET_STALL;
+         return;
+     }
+-    r = usb_ip_request_new(s, packet, length, false);
++    if (type == USB_ENDPOINT_XFER_BULK && dir) {
++        submit_size = usb_ip_bulk_read_size(qb_session_device(s->session),
++                                            packet, length);
++    }
++    r = usb_ip_request_new(s, packet, submit_size, false);
++    if (submit_size < length) {
++        r->bulk_chunk_size = submit_size;
++        packet->actual_length = 0;
++    }
+     r->transfer.type = type;
+     r->transfer.direction = dir ? QB_DIR_IN : QB_DIR_OUT;
+     r->transfer.endpoint = packet->ep->nr;
+@@ -742,7 +754,7 @@ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
+     if (!dir && length) {
+         usb_packet_copy(packet, r->buffer, length);
+     }
+-    usb_ip_submit(r, packet);
++    usb_ip_submit(r);
+ }
+ 
+ static void usb_ip_cancel_packet(USBDevice *dev, USBPacket *packet)
+@@ -782,6 +794,22 @@ static void usb_ip_handle_reset(USBDevice *dev)
+     dev->ninterfaces = 0;
+     memset(dev->altsetting, 0, sizeof(dev->altsetting));
+     usb_ip_update_endpoints(s);
++
++    if (s->guest_reset && s->session && qb_session_connected(s->session)) {
++        /*
++         * Linux USB/IP stubs translate a downstream hub's SET_FEATURE
++         * (PORT_RESET) request into a reset of the imported device.
++         */
++        r = usb_ip_request_new(s, NULL, 0, true);
++        r->port_reset = true;
++        r->transfer.type = QB_TRANSFER_CONTROL;
++        r->transfer.direction = QB_DIR_OUT;
++        r->transfer.setup[0] = USBIP_HUB_PORT_OUT;
++        r->transfer.setup[1] = USB_REQ_SET_FEATURE;
++        r->transfer.setup[2] = USBIP_PORT_FEAT_RESET;
++        r->transfer.setup[4] = 1;
++        usb_ip_submit(r);
++    }
+ }
+ 
+ static void usb_ip_realize(USBDevice *dev, Error **errp)
+@@ -878,6 +906,7 @@ static const Property usb_ip_properties[] = {
+     DEFINE_PROP_BOOL("allow-remote", USBIPDevice, allow_remote, false),
+     DEFINE_PROP_BOOL("reconnect", USBIPDevice, reconnect, true),
+     DEFINE_PROP_BOOL("wait", USBIPDevice, wait, true),
++    DEFINE_PROP_BOOL("guest-reset", USBIPDevice, guest_reset, false),
+     DEFINE_PROP_UINT32("reconnect-delay", USBIPDevice, reconnect_delay_ms, 1000),
+     DEFINE_PROP_UINT32("connect-timeout", USBIPDevice, connect_timeout_ms, 5000),
+     DEFINE_PROP_UINT32("vendorid", USBIPDevice, vendor_id, 0),
+diff --git a/src/client.cpp b/src/client.cpp
+index 496ccf9..6f40eea 100644
+--- a/src/client.cpp
++++ b/src/client.cpp
+@@ -309,14 +309,22 @@ qb_result get_descriptor(qb_session *session, std::uint8_t type,
+ qb_result cache_descriptors(qb_session *session) {
+     auto &cache = session->descriptors;
+     auto result = get_descriptor(session, 1, 0, 0, 18, &cache.device);
+-    if (result != QB_OK || cache.device.size() < 18) {
++    if (result != QB_OK || cache.device.size() != 18 ||
++        cache.device[0] != 18 || cache.device[1] != 1 || cache.device[17] == 0) {
+         return result == QB_OK ? QB_E_PROTOCOL : result;
+     }
++    const auto vendor = cache.device[8] | (std::uint16_t{cache.device[9]} << 8);
++    const auto product = cache.device[10] | (std::uint16_t{cache.device[11]} << 8);
++    if (vendor != session->device.vendor_id || product != session->device.product_id) {
++        return QB_E_PROTOCOL;
++    }
+     cache.configurations.clear();
+     for (std::uint8_t index = 0; index < cache.device[17]; ++index) {
+         std::vector<std::uint8_t> config_header;
+         result = get_descriptor(session, 2, index, 0, 9, &config_header);
+-        if (result != QB_OK || config_header.size() < 9) {
++        if (result != QB_OK || config_header.size() != 9 ||
++            config_header[0] != 9 || config_header[1] != 2 ||
++            config_header[5] == 0) {
+             return result == QB_OK ? QB_E_PROTOCOL : result;
+         }
+         const std::size_t config_length = config_header[2] |
+@@ -330,6 +338,10 @@ qb_result cache_descriptors(qb_session *session) {
+         if (result != QB_OK) {
+             return result;
+         }
++        if (configuration.size() != config_length ||
++            !std::equal(config_header.begin(), config_header.end(), configuration.begin())) {
++            return QB_E_PROTOCOL;
++        }
+         cache.configurations.push_back(std::move(configuration));
+     }
+     cache.configuration = cache.configurations.empty()
+@@ -477,13 +489,27 @@ void receiver_main(qb_session *session) {
+                 session->completion(session, &completion, transfer, session->opaque);
+             }
+         } else if (command == qb::wire::ret_unlink) {
++            qb_transfer *transfer = nullptr;
++            std::uint32_t canceled_id = 0;
+             {
+                 std::lock_guard<std::mutex> lock(session->pending_mutex);
+                 const auto unlink = session->unlinks.find(sequence);
+                 if (unlink != session->unlinks.end()) {
++                    canceled_id = unlink->second;
+                     session->unlinks.erase(unlink);
++                    if (qb::wire::get_i32(header.data() + 20) == qb::wire::unlink_won) {
++                        const auto pending = session->pending.find(canceled_id);
++                        if (pending != session->pending.end()) {
++                            transfer = pending->second.transfer;
++                            session->pending.erase(pending);
++                        }
++                    }
+                 }
+             }
++            if (transfer && session->completion) {
++                const qb_completion completion{canceled_id, QB_E_CANCELED, 0, 0, 0};
++                session->completion(session, &completion, transfer, session->opaque);
++            }
+         } else {
+             session->socket.shutdown();
+         }
+diff --git a/src/protocol.hpp b/src/protocol.hpp
+index 0c22eef..f65df62 100644
+--- a/src/protocol.hpp
++++ b/src/protocol.hpp
+@@ -19,6 +19,7 @@ constexpr std::uint32_t cmd_submit = 0x00000001;
+ constexpr std::uint32_t cmd_unlink = 0x00000002;
+ constexpr std::uint32_t ret_submit = 0x00000003;
+ constexpr std::uint32_t ret_unlink = 0x00000004;
++constexpr std::int32_t unlink_won = -104; // Linux wire value for -ECONNRESET.
+ constexpr std::size_t op_header_size = 8;
+ constexpr std::size_t device_size = 312;
+ constexpr std::size_t urb_header_size = 48;

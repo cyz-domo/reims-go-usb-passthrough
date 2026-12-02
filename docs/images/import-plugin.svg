@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 304" width="820" height="304" role="img" aria-labelledby="title description">
+  <title id="title">在 Reims-Go 导入插件</title>
+  <desc id="description">Windows 上先点击左侧插件，再点击右上方导入插件并选择 ZIP。</desc>
+  <defs>
+    <marker id="tip" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto">
+      <path d="M0 0L9 5L0 10Z" fill="#c02635"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="820" height="304" rx="16" fill="#f1f6fb"/>
+  <g font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+    <rect x="21" y="21" width="778" height="260" rx="9" fill="#fff" stroke="#cfd7e0"/>
+    <rect x="31" y="31" width="756" height="37" rx="9" fill="#eaf0f7" stroke="none"/>
+    <text x="46" y="55" font-size="14" fill="#182230" font-weight="650">Windows · Reims-Go</text>
+    <rect x="32" y="79" width="151" height="192" rx="9" fill="#f2f5fa" stroke="none"/>
+    <text x="47" y="117" font-size="14" fill="#485a6d" font-weight="400">虚拟机</text>
+    <text x="47" y="156" font-size="14" fill="#485a6d" font-weight="400">内核</text>
+    <rect x="44" y="175" width="127" height="36" rx="9" fill="#e1eeff" stroke="none"/>
+    <text x="58" y="198" font-size="15" fill="#0969da" font-weight="650">插件</text>
+    <text x="205" y="116" font-size="22" fill="#182230" font-weight="650">插件</text>
+    <rect x="650" y="92" width="119" height="35" rx="9" fill="#0969da" stroke="none"/>
+    <text x="676" y="115" font-size="15" fill="#fff" font-weight="650">导入插件</text>
+    <rect x="205" y="147" width="563" height="104" rx="9" fill="#f7f9fc" stroke="#dae3ed"/>
+    <text x="226" y="172" font-size="15" fill="#182230" font-weight="650">USB 直通</text>
+    <text x="226" y="219" font-size="15" fill="#9d1c2b" font-weight="650">点击左侧「插件」</text>
+    <path d="M217 211 C200 209 189 198 173 194" fill="none" stroke="#c02635" stroke-width="2.5" marker-end="url(#tip)"/>
+    <text x="484" y="205" font-size="15" fill="#9d1c2b" font-weight="650">选择下载的 ZIP</text>
+    <path d="M620 199 Q684 190 702 127" fill="none" stroke="#c02635" stroke-width="2.5" marker-end="url(#tip)"/>
+  </g>
+</svg>

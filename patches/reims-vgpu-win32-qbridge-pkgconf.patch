@@ -1,0 +1,26 @@
+diff --git a/scripts/install-ctl.sh b/scripts/install-ctl.sh
+--- a/scripts/install-ctl.sh
++++ b/scripts/install-ctl.sh
+@@ -749,7 +749,12 @@
+   # No docs and no test suite: users run QEMU, not its tests.
+   CONFIGURE=("$ROOT/vendor/qemu/configure" --prefix="$PREFIX" "${QEMU_CONFIGURE[@]}"
+     --enable-reims-vgpu --disable-docs --disable-tests --disable-werror)
+-  CONFIGURED="PKG_CONFIG_PATH=$PC ${CONFIGURE[*]}"
++  CONFIGURE_PKG_CONFIG_PATH="$PC${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
++  if [[ $WINDOWS == 1 ]]; then
++    # CLANG64 pkgconf uses native Windows paths and a semicolon separator.
++    CONFIGURE_PKG_CONFIG_PATH="$(cygpath -m "$PC")${PKG_CONFIG_PATH:+;$PKG_CONFIG_PATH}"
++  fi
++  CONFIGURED="PKG_CONFIG_PATH=$CONFIGURE_PKG_CONFIG_PATH ${CONFIGURE[*]}"
+   # Configure again when the source, the options, the package's directory, or
+   # the package itself changed: meson keeps the package's flags from configure
+   # (docs/lessons.md); and when ninja's dry run fails, as it does once a system
+@@ -759,7 +764,7 @@
+     ! cmp -s "$PC/reims-vgpu.pc" "$BUILD/reims-vgpu.pc.configured" ||
+     ! ninja -C "$BUILD" -n >/dev/null 2>&1; then
+     say "Configuring QEMU"
+-    (cd "$BUILD" && PKG_CONFIG_PATH="$PC${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" "${CONFIGURE[@]}")
++    (cd "$BUILD" && PKG_CONFIG_PATH="$CONFIGURE_PKG_CONFIG_PATH" "${CONFIGURE[@]}")
+     cp "$PC/reims-vgpu.pc" "$BUILD/reims-vgpu.pc.configured"
+     printf '%s\n' "$CONFIGURED" >"$BUILD/configured-with"
+     printf '%s\n' "$QEMU_SOURCE" >"$BUILD/qemu-source"

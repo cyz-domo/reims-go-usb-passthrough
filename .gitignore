@@ -1,0 +1,5 @@
+/dist/
+/.debug/
+/.build/
+.DS_Store
+Thumbs.db

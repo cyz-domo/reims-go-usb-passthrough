@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ] || [ "$(uname -s)" != Darwin ]; then
+    echo "Usage on macOS: sh build.sh REIMS_GUEST_VOLUME NEW_OUTPUT.dmg" >&2
+    exit 2
+fi
+
+src=$1
+out=$2
+case "$out" in
+    *.dmg) ;;
+    *) echo "Output must end in .dmg" >&2; exit 2 ;;
+esac
+if [ -e "$out" ]; then
+    echo "Output already exists: $out" >&2
+    exit 2
+fi
+app_src=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+out_dir=$(CDPATH='' cd "$(dirname "$out")" && pwd -P)
+stage=$(mktemp -d "$out_dir/.reims-guest-app.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+image="$stage/image"
+app="$image/USB直通助手.app"
+mkdir "$image"
+/usr/bin/osacompile -s -o "$app" "$app_src/ReimsGuestAssistant.applescript"
+resources="$app/Contents/Resources/ReimsScripts"
+mkdir "$resources"
+# Carry only redistributable scripts. Install uses the selected VM's existing
+# config or REIMSTOOLS at run time.
+cp "$src/guest-tools.sh" "$src/Install-Reims-Tools.command" "$app_src/diagnose.sh" "$app_src/iphone-session.sh" "$app_src/check-update.sh" "$resources/"
+cp "$src/LICENSE.txt" "$image/"
+ln -s /Applications "$image/Applications"
+
+iconset="$stage/USBPassthrough.iconset"
+avatar="$app_src/assets/author-avatar.png"
+mkdir "$iconset"
+for size in 16 32 128 256 512; do
+    retina=$((size * 2))
+    /usr/bin/sips -s format png -z "$size" "$size" "$avatar" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    /usr/bin/sips -s format png -z "$retina" "$retina" "$avatar" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+/usr/bin/iconutil -c icns "$iconset" -o "$app/Contents/Resources/USBPassthrough.icns"
+
+/usr/bin/plutil -replace CFBundleIdentifier -string org.reimsgo.guest-assistant "$app/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleName -string 'USB直通助手' "$app/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleDisplayName -string 'USB直通助手' "$app/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleIconFile -string USBPassthrough.icns "$app/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleShortVersionString -string 1.6 "$app/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleVersion -string 7 "$app/Contents/Info.plist"
+/usr/bin/codesign --force --sign - --timestamp=none "$app"
+/usr/bin/codesign --verify --strict "$app"
+/usr/bin/hdiutil create -quiet -format UDZO -volname 'USB直通助手' -srcfolder "$image" "$stage/guest.dmg"
+/usr/bin/hdiutil verify "$stage/guest.dmg"
+mv "$stage/guest.dmg" "$out"
+printf '%s\n' "$out"
+

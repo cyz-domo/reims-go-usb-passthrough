@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "id": "reimscommunity.usb-passthrough",
+  "version": "0.1.0-beta.5",
+  "name": {
+    "zh-CN": "USB 直通",
+    "en-US": "USB Passthrough"
+  },
+  "description": {
+    "zh-CN": "查看 Windows 共享的 USB 设备，将所选设备连接到正在运行的 Reims 虚拟机。",
+    "en-US": "List USB devices exported by Windows and connect the selected device to a running Reims VM."
+  },
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/mango6i/reims-go-usb-passthrough",
+  "engines": {
+    "reims-go": "=0.2.10-bridge-test.10 || >=0.2.10",
+    "pluginApi": "^1.0.0",
+    "uiApi": "^1.0.0 || ^2.0.0",
+    "bridgeApi": "^1.0.0"
+  },
+  "platforms": ["windows-x64"],
+  "entry": {
+    "sidecar": "reims-usb-passthrough.exe",
+    "panelDir": "panel"
+  },
+  "l10n": "locales",
+  "permissions": ["vm:read", "ui:slot", "qmp:write", "fs:plugin_data", "process:spawn"],
+  "contributes": {
+    "panels": [{
+      "id": "usb-passthrough",
+      "slot": "settings.plugin",
+      "title": {"zh-CN": "USB 直通", "en-US": "USB Passthrough"},
+      "entry": "usb.html",
+      "height": 392
+    }],
+    "hooks": [
+      {"event": "vm.afterStart"},
+      {"event": "vm.deleted"}
+    ],
+    "commands": [
+      {"id": "open-author-homepage", "title": {"zh-CN": "打开作者主页", "en-US": "Open author homepage"}},
+      {"id": "guest-start", "title": {"zh-CN": "准备客体助手的 iPhone 连接", "en-US": "Prepare iPhone connection in the guest"}},
+      {"id": "devices", "title": {"zh-CN": "扫描共享的 USB 设备", "en-US": "Scan exported USB devices"}},
+      {"id": "status", "title": {"zh-CN": "USB 直通状态", "en-US": "USB passthrough status"}},
+      {"id": "attach", "title": {"zh-CN": "连接 USB 设备", "en-US": "Connect USB device"}},
+      {"id": "detach", "title": {"zh-CN": "释放 USB 设备", "en-US": "Release USB device"}},
+      {"id": "save", "title": {"zh-CN": "下次启动时自动连接", "en-US": "Connect at next start"}},
+      {"id": "forget", "title": {"zh-CN": "取消启动时自动连接", "en-US": "Clear automatic connection"}}
+    ]
+  }
+}

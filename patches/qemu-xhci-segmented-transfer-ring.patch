@@ -1,0 +1,37 @@
+diff --git a/hw/usb/hcd-xhci.c b/hw/usb/hcd-xhci.c
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -827,7 +827,9 @@
+     bool control_td_set = 0;
+     uint32_t link_cnt = 0;
+ 
+-    do {
++    /* Bound the total scan, including links and cyclic ring segments. */
++    for (unsigned int scanned = 0;
++         scanned < TRB_LINK_LIMIT * 65536 / TRB_SIZE; scanned++) {
+         TRBType type;
+         if (dma_memory_read(xhci->as, dequeue, &trb, TRB_SIZE,
+                         MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+@@ -856,6 +858,8 @@
+             continue;
+         }
+ 
++        /* Match xhci_ring_fetch: the link limit applies between data TRBs. */
++        link_cnt = 0;
+         length += 1;
+         dequeue += TRB_SIZE;
+ 
+@@ -868,12 +872,7 @@
+         if (!control_td_set && !(trb.control & TRB_TR_CH)) {
+             return length;
+         }
+-
+-        /*
+-         * According to the xHCI spec, Transfer Ring segments should have
+-         * a maximum size of 64 kB (see chapter "6 Data Structures")
+-         */
+-    } while (length < TRB_LINK_LIMIT * 65536 / TRB_SIZE);
++    }
+ 
+     qemu_log_mask(LOG_GUEST_ERROR, "%s: exceeded maximum transfer ring size!\n",
+                           __func__);

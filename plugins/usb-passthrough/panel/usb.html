@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>USB Passthrough</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 14px; color: var(--text, #151823); background: var(--surface-0, #fff); font: 13px/1.45 var(--font-sans, system-ui); }
+  .fields, .actions { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+  label { display: grid; gap: 4px; min-width: 0; }
+  label > span { font-weight: 600; }
+  .vm { flex: 1 1 170px; }
+  .device { margin: 10px 0 12px; }
+  input, select, button { height: 32px; min-width: 0; border: 1px solid var(--border, #c6cad4); border-radius: 6px; padding: 0 8px; background: var(--surface-0, #fff); color: inherit; font: inherit; }
+  input { width: 76px; }
+  select { width: 100%; }
+  button { cursor: pointer; padding: 0 10px; }
+  button:disabled { cursor: default; opacity: .65; }
+  button.primary { background: var(--accent, #005fcc); border-color: transparent; color: white; font-weight: 600; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent, #005fcc); outline-offset: 2px; }
+  dl { margin: 12px 0 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 10px; }
+  dt { font-weight: 600; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .feedback { margin: 8px 0 0; color: var(--text-2, #495267); overflow-wrap: anywhere; }
+  .feedback:empty { display: none; }
+  footer { margin-top: 16px; }
+  footer a { color: var(--accent, #005fcc); text-decoration: underline; text-underline-offset: 2px; }
+  footer a:focus-visible { outline: 2px solid var(--accent, #005fcc); outline-offset: 3px; }
+</style>
+<main>
+  <div class="fields">
+    <label class="vm">
+      <span data-text="ui.vm">Virtual machine</span>
+      <select id="vm" disabled></select>
+    </label>
+    <label>
+      <span data-text="ui.port">USB/IP port</span>
+      <input id="port" type="number" min="1" max="65535" value="3240" required>
+    </label>
+    <button id="refresh" data-text="ui.refresh">Refresh</button>
+  </div>
+  <label class="device">
+    <span data-text="ui.device">Exported device</span>
+    <select id="device" disabled></select>
+  </label>
+  <div class="actions">
+    <button id="attach" class="primary" data-text="ui.attach" disabled>Connect</button>
+    <button id="detach" data-text="ui.detach" disabled>Release</button>
+    <button id="save" data-text="ui.save" disabled>Connect at VM start</button>
+    <button id="forget" data-text="ui.forget" disabled>Clear automatic connection</button>
+  </div>
+  <dl aria-live="polite">
+    <dt data-text="ui.windows">Windows</dt><dd id="export-status">—</dd>
+    <dt data-text="ui.qemu">QEMU</dt><dd id="route-status">—</dd>
+    <dt data-text="ui.startup">VM start</dt><dd id="saved-status">—</dd>
+  </dl>
+  <p id="feedback" class="feedback" role="status"></p>
+  <footer>
+    <a id="author-homepage" href="https://github.com/mango6i" data-text="ui.authorHomepage">Author homepage</a>
+  </footer>
+</main>
+<script>
+  'use strict';
+
+  const vm = document.getElementById('vm');
+  const port = document.getElementById('port');
+  const device = document.getElementById('device');
+  const refresh = document.getElementById('refresh');
+  const attach = document.getElementById('attach');
+  const detach = document.getElementById('detach');
+  const save = document.getElementById('save');
+  const forget = document.getElementById('forget');
+  const exportStatus = document.getElementById('export-status');
+  const routeStatus = document.getElementById('route-status');
+  const savedStatus = document.getElementById('saved-status');
+  const feedback = document.getElementById('feedback');
+  const pending = new Map();
+  let messages = {};
+  let ready = false;
+  let busy = false;
+  let status = null;
+  let devices = null;
+  let scanError = '';
+  let stateError = '';
+  let sequence = 0;
+
+  function tr(key, fallback, values = {}) {
+    return (messages[key] || fallback).replace(/\{(\w+)\}/g, (part, name) => values[name] ?? part);
+  }
+
+  function rpc(method, params) {
+    const id = String(++sequence);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(tr('ui.timeout', 'Reims-Go did not respond.')));
+      }, 35000);
+      pending.set(id, { resolve, reject, timer });
+      parent.postMessage({ type: 'reims:rpc', method, params, id }, '*');
+    });
+  }
+
+  function invoke(command, args) {
+    return rpc('command.invoke', { command, args });
+  }
+
+  function options(select, placeholder, entries) {
+    const previous = select.value;
+    select.replaceChildren(new Option(placeholder, ''));
+    for (const [value, label] of entries) select.add(new Option(label, value));
+    if (entries.some(([value]) => value === previous)) select.value = previous;
+    else if (entries.length === 1) select.value = entries[0][0];
+  }
+
+  function deviceKey(found) {
+    return found.bus_id + '/' + found.vendor;
+  }
+
+  function render() {
+    const route = status?.route;
+    const saved = status?.saved;
+    if (scanError) exportStatus.textContent = scanError;
+    else if (devices?.length) {
+      exportStatus.textContent = tr('ui.exported', '{count} exported device(s).', { count: devices.length });
+    } else if (devices) {
+      exportStatus.textContent = tr('ui.noDevice', 'The USB/IP exporter has no shared devices.');
+    } else exportStatus.textContent = '—';
+
+    if (stateError) routeStatus.textContent = stateError;
+    else if (!vm.value) routeStatus.textContent = tr('ui.selectVM', 'Select a virtual machine.');
+    else if (status?.runtime === 'offline') {
+      routeStatus.textContent = tr('ui.offline', 'QMP is unavailable. Start the VM or refresh once it is ready.');
+    } else if (status?.runtime === 'unsupported') {
+      routeStatus.textContent = tr('ui.unsupported', 'This QEMU runtime has no usb-ip support.');
+    } else if (route?.attached) {
+      routeStatus.textContent = tr('ui.attached', 'Port {bus} is connected to the virtual USB controller. Check USB or Finder in macOS.', { bus: route.bus_id });
+    } else if (route) {
+      routeStatus.textContent = tr('ui.waiting', 'Port {bus} is configured. QEMU is waiting for the device.', { bus: route.bus_id });
+    } else if (status) routeStatus.textContent = tr('ui.disconnected', 'No device connected.');
+    else routeStatus.textContent = '—';
+
+    savedStatus.textContent = saved
+      ? tr('ui.saved', 'Automatic connection on port {bus} (USB/IP {port}).', { bus: saved.bus_id, port: saved.tcp_port })
+      : tr('ui.manual', 'Manual connection.');
+    vm.disabled = busy || vm.options.length < 2;
+    port.disabled = busy;
+    device.disabled = busy || !devices?.length;
+    refresh.disabled = busy;
+    attach.disabled = busy || !vm.value || !device.value || !!route || status?.runtime !== 'ready';
+    detach.disabled = busy || !route;
+    save.disabled = busy || !vm.value || !device.value || (status?.runtime === 'unsupported');
+    forget.disabled = busy || !vm.value || (!saved && !stateError);
+  }
+
+  async function readStatus() {
+    status = null;
+    stateError = '';
+    if (!vm.value) return;
+    try {
+      status = await invoke('status', { vm: vm.value });
+    } catch (err) {
+      stateError = err.message;
+    }
+  }
+
+  async function scanDevices() {
+    scanError = '';
+    try {
+      if (!port.checkValidity()) throw new Error(tr('err.port', 'Enter a port from 1 to 65535.'));
+      devices = await invoke('devices', { port: port.value });
+    } catch (err) {
+      devices = null;
+      scanError = err.message;
+    }
+    const entries = (devices || []).map((found) => [
+      deviceKey(found), found.bus_id + '  ·  ' + found.vendor + ':' + found.product,
+    ]);
+    options(device, tr('ui.selectDevice', 'Select a device'), entries);
+  }
+
+  async function run(task) {
+    if (busy) return;
+    busy = true;
+    feedback.textContent = '';
+    render();
+    try {
+      await task();
+    } catch (err) {
+      feedback.textContent = err.message;
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function update() {
+    return run(() => Promise.all([loadVMs(), scanDevices()]));
+  }
+
+  async function loadVMs() {
+    const placeholder = tr('ui.selectVM', 'Select a virtual machine.');
+    try {
+      const vms = await rpc('vm.list', {});
+      options(vm, placeholder, vms.map(({ name }) => [name, name]));
+      await readStatus();
+    } catch (err) {
+      options(vm, placeholder, []);
+      status = null;
+      stateError = err.message;
+    }
+  }
+
+  function act(command) {
+    return run(async () => {
+      const found = devices?.find((item) => deviceKey(item) === device.value);
+      const args = { vm: vm.value, port: port.value, bus_id: found?.bus_id, vendor: found?.vendor };
+      try {
+        await invoke(command, args);
+      } finally {
+        await readStatus();
+      }
+      if (command === 'detach') await scanDevices();
+      if (command === 'attach' && status?.route && !status.route.attached) {
+        const selectedVM = vm.value;
+        setTimeout(() => {
+          if (vm.value === selectedVM) void run(readStatus);
+        }, 1500);
+      }
+    });
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== parent || !event.data) return;
+    const message = event.data;
+    if (message.type === 'reims:theme') {
+      messages = message.messages || {};
+      document.documentElement.lang = message.locale || 'en';
+      document.documentElement.dir = message.dir || 'ltr';
+      document.documentElement.style.colorScheme = message.appearance === 'dark' ? 'dark' : 'light';
+      for (const [key, value] of Object.entries(message.tokens || {})) {
+        if (value) document.documentElement.style.setProperty(key, value);
+      }
+      for (const item of document.querySelectorAll('[data-text]')) {
+        item.textContent = tr(item.dataset.text, item.textContent);
+      }
+      if (!ready) {
+        ready = true;
+        void update();
+      } else render();
+    }
+    if (message.type === 'reims:rpc-result' && pending.has(message.id)) {
+      const request = pending.get(message.id);
+      pending.delete(message.id);
+      clearTimeout(request.timer);
+      if (message.ok) request.resolve(message.result);
+      else request.reject(new Error(message.error || tr('ui.failed', 'Operation failed.')));
+    }
+  });
+
+  refresh.addEventListener('click', update);
+  document.getElementById('author-homepage').addEventListener('click', async (event) => {
+    event.preventDefault();
+    try {
+      await invoke('open-author-homepage', {});
+    } catch (error) {
+      feedback.textContent = tr('ui.authorOpenFailed', 'Could not open the author homepage.') + ' ' + error.message;
+    }
+  });
+  vm.addEventListener('change', () => run(readStatus));
+  port.addEventListener('change', () => run(scanDevices));
+  device.addEventListener('change', render);
+  for (const button of [attach, detach, save, forget]) {
+    button.addEventListener('click', () => act(button.id));
+  }
+</script>
+</html>

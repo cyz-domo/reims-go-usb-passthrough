@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 395" width="820" height="395" role="img" aria-labelledby="title description">
+  <title id="title">在 USB直通助手连接、释放和更新</title>
+  <desc id="description">在 macOS 虚拟机中用连接 iPhone 和释放 iPhone 按钮管理 USB。底部检查更新会将新版 DMG 存到虚拟机桌面。</desc>
+  <defs>
+    <marker id="tip" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto">
+      <path d="M0 0L9 5L0 10Z" fill="#c02635"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="820" height="395" rx="16" fill="#f1f6fb"/>
+  <g font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+    <rect x="22" y="22" width="776" height="350" rx="9" fill="#fff" stroke="#cfd7e0"/>
+    <rect x="32" y="32" width="756" height="35" rx="9" fill="#eaf0f7" stroke="none"/>
+    <circle cx="49" cy="49" r="5" fill="#fb6570"/><circle cx="65" cy="49" r="5" fill="#edb14a"/><circle cx="81" cy="49" r="5" fill="#8aaf82"/>
+    <text x="103" y="54" font-size="14" fill="#182230" font-weight="650">macOS · USB直通助手</text>
+    <text x="54" y="112" font-size="22" fill="#182230" font-weight="650">虚拟机连接</text>
+    <text x="180" y="111" font-size="13" fill="#485a6d" font-weight="400">v1.6</text>
+    <text x="54" y="149" font-size="15" fill="#182230" font-weight="650">USB 已连接 · 1 台设备</text>
+    <rect x="478" y="124" width="126" height="32" rx="9" fill="#e9f1fa" stroke="none"/>
+    <text x="495" y="146" font-size="14" fill="#182230" font-weight="650">连接 iPhone</text>
+    <rect x="613" y="124" width="126" height="32" rx="9" fill="#e9f1fa" stroke="none"/>
+    <text x="630" y="146" font-size="14" fill="#182230" font-weight="650">释放 iPhone</text>
+    <text x="54" y="198" font-size="16" fill="#182230" font-weight="650">已连接的 USB 设备（1）</text>
+    <rect x="54" y="211" width="695" height="68" rx="9" fill="#f7f9fc" stroke="#dae3ed"/>
+    <text x="72" y="251" font-size="16" fill="#182230" font-weight="550">iPhone X · iOS 16.6</text>
+    <text x="480" y="105" font-size="14" fill="#9d1c2b" font-weight="650">接到虚拟机</text>
+    <path d="M574 106 L551 122" fill="none" stroke="#c02635" stroke-width="2.5" marker-end="url(#tip)"/>
+    <text x="638" y="105" font-size="14" fill="#9d1c2b" font-weight="650">交回 Windows</text>
+    <path d="M723 105 L686 122" fill="none" stroke="#c02635" stroke-width="2.5" marker-end="url(#tip)"/>
+    <text x="54" y="337" font-size="15" fill="#0969da" font-weight="600">作者主页</text>
+    <path d="M53 343h61" stroke="#0969da"/>
+    <rect x="620" y="312" width="126" height="35" rx="9" fill="#e3effe" stroke="none"/>
+    <text x="650" y="335" font-size="15" fill="#0969da" font-weight="650">检查更新</text>
+    <text x="340" y="335" font-size="15" fill="#9d1c2b" font-weight="650">新版 DMG 下载到虚拟机桌面</text>
+    <path d="M553 330 H613" fill="none" stroke="#c02635" stroke-width="2.5" marker-end="url(#tip)"/>
+  </g>
+</svg>
