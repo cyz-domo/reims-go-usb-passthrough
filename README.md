@@ -16,9 +16,10 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 
 ## 1. 在 Windows 准备 USB 直通
 
-1. 准备 Windows x64、Reims-Go v0.2.11 或兼容版本，以及含 QBridge `usb-ip` 的 Reims vGPU 运行时。用 `qemu-system-x86_64.exe -device usb-ip,help` 检查运行时。
-2. 打开 Reims-Go 的「插件 → 导入插件」，选择 Release 中的 ZIP。启用插件时，Reims-Go 会列出原生程序的 SHA-256 和启动本地控制器所需的权限。
-3. 首次配置跟随[运行时和导出端配置](docs/build.md#首次配置一键连接)为这台虚拟机准备 USB/IP 导出端和已签名的 libusb-win32 驱动。以管理员身份运行 Reims-Go 并启动这台虚拟机。
+1. 准备 Windows x64 和 Reims-Go v0.2.11 或兼容版本。原版稳定运行时 `2df30ff` 缺少 `usb-ip`。请按说明准备[带 QBridge 的运行时包](docs/build.md#构建带-qbridge-的运行时)。
+2. 正常关闭现有虚拟机，在「内核 → 导入运行时包」导入并选用该运行时。若虚拟机处于挂起状态，先用原运行时恢复，再关机。使用新运行时中的 `qemu-system-x86_64.exe -device usb-ip,help` 确认能列出 `usb-ip` 的属性。
+3. 打开 Reims-Go 的「插件 → 导入插件」，选择 Release 中的 ZIP。启用插件时，Reims-Go 会列出原生程序的 SHA-256 和启动本地控制器所需的权限。
+4. 首次使用时，按[一键连接配置说明](docs/build.md#首次配置一键连接)为这台虚拟机准备 USB/IP 导出端和已签名的 libusb-win32 驱动。以管理员身份运行 Reims-Go 并启动同一台虚拟机。
 
 ![带箭头的 Reims-Go 插件导入示意图](docs/images/import-plugin.svg)
 
@@ -50,7 +51,12 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 
 访达备份与恢复、完整 IPSW 恢复、Recovery/DFU 自动重连、签名安装和 LLDB 调试待实机验收。
 
-若 Windows 插件面板报告本地 `127.0.0.1:3240` 尚未监听，等待虚拟机内的助手准备好，再点「连接 iPhone」。按需导出模式只在接入手机时打开该端口。若一直显示「直通控制器尚未就绪」，查看[排查步骤](docs/build.md#直通控制器尚未就绪)。
+## 常见连接问题
+
+- **当前 QEMU 缺少 `usb-ip`**。正常关机，在「内核」选用带 QBridge 的运行时，再启动同一台虚拟机。运行中的虚拟机仍使用启动时的运行时。
+- **Windows 插件面板显示 `127.0.0.1:3240` 尚未监听**。按需导出模式只在接入手机时打开该端口。等待客体助手显示控制器就绪，再点「连接 iPhone」。
+- **Windows 未检测到 iPhone**。用支持数据传输的 USB 线连接并解锁，确认 Windows 设备管理器能检测到 iPhone，再在助手中连接。
+- **直通控制器尚未就绪**。检查指定虚拟机的配置和 ReimsShare 是否可读写。详见[排查步骤](docs/build.md#直通控制器尚未就绪)。
 
 ## iPhone 镜像
 
