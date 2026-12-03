@@ -113,7 +113,7 @@ bash scripts/build-qbridge-runtime.sh /path/to/reims-vgpu /path/to/qbridge /path
 
 [Windows 插件构建工作流](../.github/workflows/usb-plugin.yml)固定了上面的 Reims-Go 源码提交和打包所用 CLI 的 SHA-256。工作流运行 Go 测试，以 Reims-Go CLI 打包并进行静态检查，生成 Windows 插件 ZIP、SHA-256 校验文件和扫描报告。
 
-手动运行工作流可下载构建产物。推送与插件清单版本一致的 `usb-plugin-v<版本>` 标记会发布该插件的 GitHub 预发布。上架时使用预发布里的 ZIP 文件名和 SHA-256，在 [Reims-Go 插件市场](https://github.com/reims-go/plugins)登记。
+在 Actions 手动运行工作流可下载构建产物。在 `main` 上勾选「Publish the Windows prerelease from main」，或推送与插件清单版本一致的 `usb-plugin-v<版本>` 标签，即可由工作流发布 GitHub 预发布。上架时使用预发布里的 ZIP 文件名和 SHA-256，在 [Reims-Go 插件市场](https://github.com/reims-go/plugins)登记。
 
 ## 发布助手更新
 

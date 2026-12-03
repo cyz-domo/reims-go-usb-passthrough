@@ -2,6 +2,11 @@ name: Build USB passthrough plugin
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the Windows prerelease from main
+        type: boolean
+        default: false
   push:
     tags:
       - 'usb-plugin-v*'
@@ -12,6 +17,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
     steps:
       - name: Check out plugin source
         uses: actions/checkout@v4
@@ -36,6 +43,7 @@ jobs:
           node-version: '22'
 
       - name: Build, pack and validate the Windows plugin
+        id: package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -80,6 +88,7 @@ jobs:
 
           $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $packageName" | Set-Content -Encoding ascii -LiteralPath 'dist/SHA256SUMS.txt'
+          "tag=$tag" >> $env:GITHUB_OUTPUT
           Write-Host "SHA-256 $hash"
 
       - uses: actions/upload-artifact@v4
@@ -89,8 +98,11 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/usb-plugin-v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/usb-plugin-v') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish)
     needs: build
+    concurrency: usb-plugin-release-${{ needs.build.outputs.tag }}
     runs-on: windows-latest
     permissions:
       contents: write
@@ -104,6 +116,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           $packages = @(Get-ChildItem -LiteralPath dist -File -Filter '*.zip')
@@ -121,7 +134,22 @@ jobs:
           SHA256SUMS.txt 对应 Windows 插件 ZIP。plugin-doctor.json 记录插件的静态检查和权限。
           '@
           $notes | Set-Content -Encoding utf8NoBOM -LiteralPath 'dist/release-notes.md'
-          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --verify-tag --prerelease --latest=false `
-            --title "USB 直通插件 $($env:GITHUB_REF_NAME -replace '^usb-plugin-v', 'v')" --notes-file dist/release-notes.md `
+          $tagOptions = @('--verify-tag')
+          if ($env:GITHUB_REF_TYPE -ne 'tag') {
+            $repoApi = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY"
+            $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+            Invoke-RestMethod -Uri "$repoApi/git/ref/tags/$env:RELEASE_TAG" -Headers $headers `
+              -SkipHttpErrorCheck -StatusCodeVariable tagStatus | Out-Null
+            if ($tagStatus -eq 200) {
+              $commit = Invoke-RestMethod -Uri "$repoApi/commits/$env:RELEASE_TAG" -Headers $headers
+              if ($commit.sha -ne $env:GITHUB_SHA) { throw 'The release tag is already attached to another commit.' }
+            } elseif ($tagStatus -eq 404) {
+              $tagOptions = @('--target', $env:GITHUB_SHA)
+            } else {
+              throw "Cannot verify the release tag (HTTP $tagStatus)."
+            }
+          }
+          gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY @tagOptions --prerelease --latest=false `
+            --title "USB 直通插件 $($env:RELEASE_TAG -replace '^usb-plugin-v', 'v')" --notes-file dist/release-notes.md `
             $packages[0].FullName dist/SHA256SUMS.txt dist/plugin-doctor.json
           if ($LASTEXITCODE -ne 0) { throw 'GitHub did not publish the release.' }
