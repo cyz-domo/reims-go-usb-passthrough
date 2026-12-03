@@ -55,7 +55,7 @@ Copy-Item -LiteralPath "$source/scripts/build-usb-plugin.ps1" -Destination "$bas
 
 New-Item -ItemType Directory -Path "$source/dist" -Force | Out-Null
 & "$base/scripts/build-usb-plugin.ps1" -ReimsGoExe 'D:\Reims-Go\reims-go.exe' `
-  -OutputPath "$source/dist/Reims-USB-Passthrough-v0.1.0-beta.5.zip"
+  -OutputPath "$source/dist/reimscommunity.usb-passthrough-0.1.0-beta.6.zip"
 ```
 
 使用 `reims-go.exe plugin doctor <ZIP路径>` 扫描生成的 ZIP。插件依赖 Reims-Go 上游 SDK 及 QMP 客户端。
@@ -108,6 +108,12 @@ bash scripts/build-qbridge-runtime.sh /path/to/reims-vgpu /path/to/qbridge /path
 ```
 
 脚本会编译 QBridge 和原生 QEMU，并检查 `usb-ip` 与 `reims-graphics-pci`。输出含 `data/reims-ctl/qemu/current` 和构建来源记录。用 [打包脚本](../scripts/package-qbridge-runtime.py) 将此 QEMU 与对应的官方 Reims 基线运行时目录组合。向 `--runtime` 传入含 `bin` 和 `share` 的构建目录，向 `--qbridge-source` 传入构建保留的 `qbridge-source`。`--qemu-source` 使用对应提交的独立源码副本，并在该副本中应用实际使用的运行时补丁。源码副本还需要包含构建所用的 `hw/usb/dev-usbip.c`，可从构建保留的 `qbridge-source/qemu/hw/usb/dev-usbip.c` 复制。用 `python scripts/package-qbridge-runtime.py --help` 查看全部输入。Reims-Go 的「内核 → 导入运行时包」可导入生成的 ZIP。公开分发运行时应随包提供对应完整源码和上游许可。
+
+## 发布 Windows 插件
+
+[Windows 插件构建工作流](../.github/workflows/usb-plugin.yml)固定了上面的 Reims-Go 源码提交和打包所用 CLI 的 SHA-256。工作流运行 Go 测试，以 Reims-Go CLI 打包并进行静态检查，生成 Windows 插件 ZIP、SHA-256 校验文件和扫描报告。
+
+手动运行工作流可下载构建产物。推送与插件清单版本一致的 `usb-plugin-v<版本>` 标记会发布该插件的 GitHub 预发布。上架时使用预发布里的 ZIP 文件名和 SHA-256，在 [Reims-Go 插件市场](https://github.com/reims-go/plugins)登记。
 
 ## 发布助手更新
 

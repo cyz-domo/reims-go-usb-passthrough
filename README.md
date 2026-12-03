@@ -8,11 +8,11 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 
 | 文件 | 用途 |
 | --- | --- |
-| `Reims-USB-Passthrough-v0.1.0-beta.5.zip` | 在 Windows 的 Reims-Go 中导入 |
+| `reimscommunity.usb-passthrough-0.1.0-beta.6.zip` | 在 Windows 的 Reims-Go 中导入 |
 | `Reims-USB-Passthrough-Assistant-1.6.dmg` | 在 macOS 虚拟机中安装 USB直通助手 |
 | `SHA256SUMS.txt` | 校验下载包 |
 
-[下载 v1.6](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/v1.6)
+[下载 Windows 插件](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/usb-plugin-v0.1.0-beta.6) · [下载 macOS USB直通助手 v1.6](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/v1.6)
 
 ## 1. 在 Windows 准备 USB 直通
 
@@ -40,7 +40,15 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 
 ## 已实测范围
 
-Windows 上的 Reims/WHPX 和带 QBridge 的运行时已实测一台普通模式 iPhone X（iOS 16.6）接入、释放、重新接入。macOS 访达可读设备，Xcode 26.5 通过 USB 报告设备可用。完整 IPSW 恢复、Recovery/DFU 自动重连及签名安装和 LLDB 调试待实机验收。
+以下为此前在 Windows 的 Reims/WHPX 搭配带 QBridge 的运行时，在 macOS 虚拟机内连接普通模式 iPhone 的真机测试记录。
+
+| 机型 | iOS | 已验证 |
+| --- | --- | --- |
+| iPhone XR | 15.1（19B74） | 客体助手列出手机，爱思助手读取设备信息 |
+| iPhone X | 16.6（20G75） | 接入、释放和重连，访达和爱思助手识别，Xcode 26.5 报告设备可用 |
+| iPhone 14 Pro Max | 27.0.1 | 客体助手列出手机，访达显示设备管理页面 |
+
+访达备份与恢复、完整 IPSW 恢复、Recovery/DFU 自动重连、签名安装和 LLDB 调试待实机验收。
 
 若 Windows 插件面板报告本地 `127.0.0.1:3240` 尚未监听，等待虚拟机内的助手准备好，再点「连接 iPhone」。按需导出模式只在接入手机时打开该端口。若一直显示「直通控制器尚未就绪」，查看[排查步骤](docs/build.md#直通控制器尚未就绪)。
 

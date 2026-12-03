@@ -1,0 +1,127 @@
+name: Build USB passthrough plugin
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'usb-plugin-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out plugin source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the Reims-Go build baseline
+        uses: actions/checkout@v4
+        with:
+          repository: Nwflower/Reims-Go
+          ref: fe139def0c84146e88537341b7b5943ad96e04cd
+          path: reims-go-build
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: reims-go-build/go.mod
+          cache-dependency-path: reims-go-build/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build, pack and validate the Windows plugin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content -Raw -LiteralPath 'plugins/usb-passthrough/plugin.json' | ConvertFrom-Json
+          $tag = "usb-plugin-v$($manifest.version)"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) {
+            throw "The tag must match the plugin manifest version ($tag)."
+          }
+
+          $reims = Join-Path $env:RUNNER_TEMP 'reims-go-v0.2.12-windows-amd64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/Nwflower/Reims-Go/releases/download/v0.2.12/reims-go-v0.2.12-windows-amd64.exe' -OutFile $reims
+          if ((Get-FileHash -LiteralPath $reims -Algorithm SHA256).Hash -ne
+              '9bb1cbc25085acd1b2b4aed4dd422775030d7829b865e15ee79a301e161ee206') {
+            throw 'The Reims-Go CLI did not match the upstream release checksum.'
+          }
+
+          New-Item -ItemType Directory -Path 'reims-go-build/plugins', 'dist' -Force | Out-Null
+          Copy-Item -LiteralPath 'plugins/usb-passthrough' -Destination 'reims-go-build/plugins' -Recurse
+          Copy-Item -LiteralPath 'internal/qmp/usbip.go' -Destination 'reims-go-build/internal/qmp'
+          Copy-Item -LiteralPath 'scripts/build-usb-plugin.ps1' -Destination 'reims-go-build/scripts'
+          $packageName = "$($manifest.id)-$($manifest.version).zip"
+          $package = Join-Path (Resolve-Path dist) $packageName
+
+          Push-Location reims-go-build
+          try {
+            go test ./plugins/usb-passthrough ./internal/qmp
+            if ($LASTEXITCODE -ne 0) { throw 'USB plugin tests failed.' }
+          } finally {
+            Pop-Location
+          }
+
+          & ./reims-go-build/scripts/build-usb-plugin.ps1 -ReimsGoExe $reims -OutputPath $package
+          $env:REIMS_GO_DATA_ROOT = Join-Path $env:RUNNER_TEMP 'reims-plugin-doctor'
+          $report = & $reims plugin doctor --json $package | Out-String
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin doctor failed.' }
+          $report | Set-Content -Encoding utf8NoBOM -LiteralPath 'dist/plugin-doctor.json'
+          $result = $report | ConvertFrom-Json
+          if (-not $result.passed -or $result.hard_blocked -or $result.plugin_id -ne $manifest.id -or
+              $result.version -ne $manifest.version) {
+            throw 'Plugin doctor rejected the package.'
+          }
+
+          $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $packageName" | Set-Content -Encoding ascii -LiteralPath 'dist/SHA256SUMS.txt'
+          Write-Host "SHA-256 $hash"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usb-plugin
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/usb-plugin-v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: usb-plugin
+          path: dist
+
+      - name: Publish the plugin prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = @(Get-ChildItem -LiteralPath dist -File -Filter '*.zip')
+          if ($packages.Count -ne 1) { throw 'Expected one Windows plugin package.' }
+          $hash = (Get-FileHash -LiteralPath $packages[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifestHash = (Get-Content -Raw -LiteralPath 'dist/SHA256SUMS.txt').Trim()
+          if ($manifestHash -ne "$hash  $($packages[0].Name)") { throw 'The build artifact checksum did not match.' }
+
+          $notes = @'
+          Reims-Go 的 Windows USB 直通插件测试版，需要带 QBridge usb-ip 的 Reims vGPU 运行时和本地 USB/IP 导出端。
+
+          - [安装与首次配置](https://github.com/mango6i/reims-go-usb-passthrough/blob/main/docs/build.md#首次配置一键连接)
+          - [macOS USB直通助手 v1.6](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/v1.6)
+
+          SHA256SUMS.txt 对应 Windows 插件 ZIP。plugin-doctor.json 记录插件的静态检查和权限。
+          '@
+          $notes | Set-Content -Encoding utf8NoBOM -LiteralPath 'dist/release-notes.md'
+          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --verify-tag --prerelease --latest=false `
+            --title "USB 直通插件 $($env:GITHUB_REF_NAME -replace '^usb-plugin-v', 'v')" --notes-file dist/release-notes.md `
+            $packages[0].FullName dist/SHA256SUMS.txt dist/plugin-doctor.json
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub did not publish the release.' }
