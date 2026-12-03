@@ -5,7 +5,7 @@
 ## 首次配置一键连接
 
 1. 在 Windows 从 Releases 下载 ZIP，在 Reims-Go 的「插件 → 导入插件」中启用。确认插件来源和 SHA-256。
-2. 在 Reims-Go 的「内核」页选择带 QBridge 的运行时。用该运行时的 QEMU 运行 `qemu-system-x86_64.exe -device usb-ip,help`。能列出 `usb-ip` 属性后，继续配置导出端。
+2. 正常关闭现有虚拟机，在 Reims-Go 的「内核 → 导入运行时包」导入并启用 [`2df30ff-usb1`](#构建-usb-运行时-2df30ff-usb1)。用该运行时的 QEMU 运行 `qemu-system-x86_64.exe -device usb-ip,help`。能列出 `usb-ip` 属性后，继续配置导出端。
 3. 安装官方 [usbipd-win](https://github.com/dorssel/usbipd-win/releases)，保留 Windows 的 USB 设备枚举组件。关闭正在使用手机的 Windows 管理程序，确保 USB/IP 服务和 3240 端口没有别的导出会话。获取[配套导出端](#构建-usbip-导出端)及 [libusb-win32 1.4.0.2 官方签名包](https://github.com/mcuee/libusb-win32/releases/tag/release_1.4.0.2)。解压 libusb-win32，使用包含 `libusb0.inf`、`libusb0.cat` 和 `amd64/libusb0.sys` 的 `bin` 目录。
 4. 从本仓库源码目录打开 PowerShell 7，按自己的 Reims-Go 数据目录、虚拟机名和文件路径填写下列参数。若导出端使用独立的 .NET 运行时目录，增加 `-DotNetRoot`，指向含 `shared` 目录的 .NET 根目录。
 
@@ -91,9 +91,49 @@ try {
 
 将配置脚本的 `-Exporter` 指向构建输出的 `Usbipd/bin/x64/Release/net11.0/usbipd.exe`，保留同目录依赖。控制器只临时使用微软签名的原始 libusb-win32 包。
 
+## 构建 USB 运行时 2df30ff-usb1
+
+`2df30ff-usb1` 是本项目基于官方 Windows x64 运行时 `2df30ff` 编译的 USB 版。默认运行时 `2df30ff` 用作构建输入，生成的运行时使用独立的版本号和挂起兼容标识。构建脚本只向新工作目录写入文件，可以用已安装的 `2df30ff` 目录作为只读输入。
+
+| 组件 | 固定提交或校验值 |
+| --- | --- |
+| Reims vGPU | `2df30ffea95510a7f4c775967941979e2b49ef64` |
+| Reims QEMU | `e6d7cb7422cd85b5afcec1cf7206d37a638f7f39` |
+| Metal2Vulkan | `19090d5f2e60185359200046e0b72e96ce60099a` |
+| QBridge | `42cf5d4d34372b82d3856b9e5c51c01bb80fe97c` |
+| 官方源码归档 SHA-256 | `078809ae654acfa8de55744edfb197402ce73c896d053fa534bd6ea212bcb90f` |
+
+1. 从[官方运行时发布页](https://github.com/reims-go/reims-vgpu/releases/tag/runtime-2df30ff)下载 `reims-runtime-src-2df30ff.tar.zst`。Windows 端已有官方 `2df30ff` 时，找到 Reims-Go 数据目录中的 `runtimes/2df30ff`。也可从同一发布页下载并解压 `reims-runtime-win-x64-2df30ff.tar.zst`，使用包含 `manifest.json` 的目录。
+2. 在 Windows x64 的 MSYS2 CLANG64 中准备 Git、Rustup 及 Reims vGPU 官方构建依赖。Rust 使用 `nightly-2026-11-03-x86_64-pc-windows-gnullvm`。MSYS2 工具链还需要用于设备树的 `mingw-w64-clang-x86_64-dtc`。使用不含空格的新工作目录。可参照上游源码归档中的 `README.md` 和 `MSYS2-PACKAGES.txt`。[上游 Windows 构建文档](https://github.com/reims-go/reims-vgpu/blob/2df30ffea95510a7f4c775967941979e2b49ef64/scripts/install-ctl.sh)
+3. 在本仓库源码目录打开 CLANG64，运行以下命令。把示例中的归档、Reims-Go 数据目录和新工作目录替换成实际路径。
+
+```bash
+rustup toolchain install nightly-2026-11-03-x86_64-pc-windows-gnullvm --profile minimal
+git clone https://github.com/maasir554/qbridge.git /d/reims-build/qbridge
+git -C /d/reims-build/qbridge checkout --detach 42cf5d4d34372b82d3856b9e5c51c01bb80fe97c
+
+bash scripts/build-usb-runtime-2df30ff.sh \
+  /d/reims-build/reims-runtime-src-2df30ff.tar.zst \
+  /d/Reims-GoData/runtimes/2df30ff \
+  /d/reims-build/qbridge \
+  /d/reims-build/2df30ff-usb1
+```
+
+脚本校验官方源码、检查基础运行时及 QBridge 的版本，运行 QBridge 测试，编译带 WHPX 和 Reims vGPU 的原生 QEMU，并检查打包输入中的 `usb-ip`、`reims-graphics-pci` 和 WHPX。成功后在工作目录的 `dist` 生成以下文件。
+
+| 文件 | 用途 |
+| --- | --- |
+| `reims-runtime-win-x64-2df30ff-usb1.zip` | 在 Reims-Go 的「内核 → 导入运行时包」中选择，确认当前运行时变为 `2df30ff-usb1` |
+| `reims-runtime-src-2df30ff-usb1.tar.gz` | 保存本地构建对应的源码和补丁 |
+| `SHA256SUMS.txt` | 校验上述两个包 |
+
+回退时先在助手中释放 iPhone，再正常关闭将要切换的虚拟机，在「内核」选回 `2df30ff` 或之前用过的运行时。曾挂起的虚拟机要用创建挂起状态的运行时恢复，然后关机切换。
+
+QBridge 的 QEMU 适配器声明 MIT，整库的再分发许可待确认。仓库公开的是本项目的脚本和补丁，运行时 ZIP 及对应源码由脚本在本地生成。[第三方来源](../NOTICE.md)
+
 ## 构建带 QBridge 的运行时
 
-在 Windows 的 MSYS2 CLANG64 终端中准备已初始化子模块的 [Reims vGPU](https://github.com/steelbrain/reims-vgpu) 工作副本和 [QBridge](https://github.com/maasir554/qbridge) 工作副本。实测基线如下：
+以下是旧版 `3731afd` 实验运行时的构建步骤。在 Windows 的 MSYS2 CLANG64 终端中准备已初始化子模块的 [Reims vGPU](https://github.com/steelbrain/reims-vgpu) 工作副本和 [QBridge](https://github.com/maasir554/qbridge) 工作副本。实测基线如下：
 
 | 组件 | 提交 |
 | --- | --- |
