@@ -28,16 +28,20 @@ def files_under(root):
     return sorted(path for path in root.rglob("*") if path.is_file())
 
 
-def add_sources(bundle, qemu, qbridge):
-    tracked = subprocess.check_output(["git", "-C", qemu, "ls-files", "-z"]).split(b"\0")
-    entries = {Path(name.decode("utf-8")) for name in tracked if name}
-    entries.add(Path("hw/usb/dev-usbip.c"))
-    for relative in sorted(entries):
-        source = qemu / relative
-        if source.is_file() or source.is_symlink():
-            bundle.add(source, "qemu/" + relative.as_posix(), recursive=False)
-    for source in files_under(qbridge):
-        relative = source.relative_to(qbridge)
+def add_sources(bundle, args):
+    if args.reims_release_source:
+        bundle.add(args.reims_release_source, f"src/{args.reims_release_source.name}")
+    else:
+        qemu = args.qemu_source
+        tracked = subprocess.check_output(["git", "-C", qemu, "ls-files", "-z"]).split(b"\0")
+        entries = {Path(name.decode("utf-8")) for name in tracked if name}
+        entries.add(Path("hw/usb/dev-usbip.c"))
+        for relative in sorted(entries):
+            source = qemu / relative
+            if source.is_file() or source.is_symlink():
+                bundle.add(source, "qemu/" + relative.as_posix(), recursive=False)
+    for source in files_under(args.qbridge_source):
+        relative = source.relative_to(args.qbridge_source)
         if ".git" not in relative.parts:
             bundle.add(source, "qbridge/" + relative.as_posix(), recursive=False)
 
@@ -48,21 +52,31 @@ def package(args):
     base_id = manifest["commit"]
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.release_id) or args.release_id == base_id:
         raise ValueError("Use a new runtime ID")
-    if any(
-        args.output.resolve().is_relative_to(source.resolve())
-        for source in (args.base, args.runtime, args.qemu_source, args.qbridge_source)
-    ):
+    input_dirs = [args.base, args.runtime, args.qemu_source, args.qbridge_source]
+    if args.reims_release_source:
+        input_dirs.append(args.reims_release_source)
+    if any(args.output.resolve().is_relative_to(source.resolve()) for source in input_dirs):
         raise ValueError("Output must be outside the input trees")
     for name, expected in manifest["sha256"].items():
         if sha256(args.base / name) != expected.lower():
             raise ValueError(f"Base runtime file failed its SHA-256 check: {name}")
-    for required in (
+    required_files = [
         args.runtime / "bin/qemu-system-x86_64.exe",
         args.runtime / "bin/libqbridge.dll",
-        args.runtime / "bin/share/kvmvapic.bin",
         args.qemu_source / "hw/usb/dev-usbip.c",
         args.qbridge_source / "src/client.cpp",
-    ):
+    ]
+    if args.reims_release_source:
+        required_files.extend((
+            args.reims_release_source / "README.md",
+            args.runtime / "bin/reims-vgpu-compile.exe",
+            args.runtime / "bin/libfdt-1.dll",
+            args.runtime / "licenses/MSYS2-dtc-GPL.txt",
+            args.runtime / "licenses/MSYS2-dtc-package.txt",
+        ))
+    else:
+        required_files.append(args.runtime / "bin/share/kvmvapic.bin")
+    for required in required_files:
         if not required.is_file():
             raise FileNotFoundError(required)
 
@@ -72,22 +86,44 @@ def package(args):
     stage = args.output / bundle_name
     shutil.copytree(args.base, stage)
     shutil.copytree(args.runtime / "bin", stage / "qemu/bin", dirs_exist_ok=True)
-    shutil.copytree(args.runtime / "share", stage / "qemu/share", dirs_exist_ok=True)
+    if args.reims_release_source:
+        shutil.copytree(args.runtime / "licenses", stage / "licenses", dirs_exist_ok=True)
+        with (stage / "NOTICE.md").open("a", encoding="utf-8") as notice:
+            notice.write(
+                "\n## Local QBridge USB runtime\n\n"
+                "The added libfdt-1.dll comes from the MSYS2 CLANG64 dtc package. "
+                "See licenses/MSYS2-dtc-package.txt and licenses/MSYS2-dtc-GPL.txt.\n\n"
+                "This build is for local use. The QBridge adapter declares MIT. "
+                "The license for redistribution of the whole QBridge library is unverified.\n"
+            )
+    else:
+        shutil.copytree(args.runtime / "share", stage / "qemu/share", dirs_exist_ok=True)
 
     project = Path(__file__).resolve().parents[1]
-    for name, target in USB_PATCHES:
-        source = project / "patches" / name
-        shutil.copy2(source, stage / "patches" / name)
-        manifest.setdefault("patches", []).append({"name": name, "target": target, "sha256": sha256(source)})
+    patches = [(project / "patches" / name, target) for name, target in USB_PATCHES]
+    if args.reims_release_source:
+        patches.append((
+            args.qbridge_source / "qemu/patches/0001-hw-usb-build-usb-ip-when-qbridge-is-installed.patch",
+            "vendor/qemu",
+        ))
+    (stage / "patches").mkdir(exist_ok=True)
+    for source, target in patches:
+        shutil.copy2(source, stage / "patches" / source.name)
+        manifest.setdefault("patches", []).append({"name": source.name, "target": target, "sha256": sha256(source)})
 
     source_path = args.output / source_name
     with tarfile.open(source_path, "w:gz", compresslevel=3) as bundle:
-        add_sources(bundle, args.qemu_source, args.qbridge_source)
+        add_sources(bundle, args)
         for path in files_under(stage / "patches"):
             bundle.add(path, "patches/" + path.name, recursive=False)
         bundle.add(base_manifest, "base-runtime-manifest.json", recursive=False)
-        bundle.add(Path(__file__), "package-qbridge-runtime.py", recursive=False)
-        bundle.add(project / "scripts/build-qbridge-runtime.sh", "build-qbridge-runtime.sh", recursive=False)
+        build_script = (
+            "build-usb-runtime-2df30ff.sh" if args.reims_release_source else "build-qbridge-runtime.sh"
+        )
+        bundle.add(Path(__file__), "scripts/package-qbridge-runtime.py", recursive=False)
+        bundle.add(project / "scripts" / build_script, f"scripts/{build_script}", recursive=False)
+        for path in ("docs/build.md", "LICENSE", "NOTICE.md"):
+            bundle.add(project / path, path, recursive=False)
 
     manifest.update(
         name=bundle_name,
@@ -98,6 +134,7 @@ def package(args):
         source_package=source_name,
         qbridge_commit=args.qbridge_commit,
         base_runtime=base_id,
+        suspend_compat_id=args.release_id,
         built_at=datetime.now(timezone.utc).isoformat(),
     )
     manifest.pop("symbols_package", None)
@@ -109,11 +146,16 @@ def package(args):
         for path in paths
         if path.suffix.lower() in {".exe", ".dll"}
     }
-    manifest["raw_bytes"] = sum(path.stat().st_size for path in paths)
+    content_bytes = sum(path.stat().st_size for path in paths)
+    manifest["raw_bytes"] = content_bytes
     manifest_path = stage / "manifest.json"
-    raw = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-    manifest["raw_bytes"] += len(raw.encode("utf-8"))
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    while True:
+        raw = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        total_bytes = content_bytes + len(raw)
+        if total_bytes == manifest["raw_bytes"]:
+            break
+        manifest["raw_bytes"] = total_bytes
+    manifest_path.write_bytes(raw)
 
     archive = args.output / (bundle_name + ".zip")
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as bundle:
@@ -129,9 +171,10 @@ def package(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, required=True, help="Unchanged base runtime directory")
-    parser.add_argument("--runtime", type=Path, required=True, help="Tested QEMU runtime with bin and share directories")
+    parser.add_argument("--runtime", type=Path, required=True, help="Tested QEMU runtime or its rebuilt overlay")
     parser.add_argument("--qemu-source", type=Path, required=True, help="Patched QEMU source checkout")
     parser.add_argument("--qbridge-source", type=Path, required=True, help="Patched QBridge source tree")
+    parser.add_argument("--reims-release-source", type=Path, help="Patched complete Reims release source tree")
     parser.add_argument("--qbridge-commit", required=True, help="Upstream revision of the QBridge source tree")
     parser.add_argument("--release-id", required=True)
     parser.add_argument("--output", type=Path, required=True, help="New output directory under a Reims data root")
