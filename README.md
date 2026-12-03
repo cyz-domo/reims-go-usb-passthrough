@@ -4,6 +4,19 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 
 创建虚拟机和安装 macOS 的步骤见 [Reims-Go 原项目](https://github.com/Nwflower/Reims-Go)。
 
+## 日常连接
+
+Windows 和这台虚拟机完成一次[首次安装](#1-在-windows-准备-usb-直通)后，每次接手机按这四步操作。
+
+1. **在 Windows 电脑上插线**。用支持数据传输的 USB 线连接 iPhone，解锁手机。
+2. **在 macOS 虚拟机里点连接**。打开「访达 → 应用程序 → USB直通助手」，点窗口上方的「连接 iPhone」。
+3. **在虚拟机访达里确认**。看到助手的「已连接的 USB 设备」列出手机后，打开访达，在侧边栏的「位置」点 iPhone。出现配对提示时，按访达和手机的提示点「信任」。[Apple 的信任操作说明](https://support.apple.com/zh-cn/109054)
+4. **用完交回 Windows**。点助手里的「释放 iPhone」，等手机从设备列表消失。
+
+![在 USB直通助手上方连接或释放 iPhone，连接后下方显示设备列表](docs/images/assistant-controls.svg)
+
+「检查 USB 与网络」用于查看状态。出现「Windows 未找到可连接的 iPhone」时，检查数据线和手机解锁状态，再点「连接 iPhone」。
+
 ## 下载与获取
 
 | 组件 | 版本 | 获取方式和用途 |
@@ -29,13 +42,10 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 
 ## 2. 在虚拟机连接、释放和检查更新
 
-1. 在 macOS 中打开 DMG，将「USB直通助手」拖到「应用程序」。首次使用剪贴板互通、共享目录或防休眠时，先在 Reims-Go 为该虚拟机启用 Guest Tools 和共享目录，再点助手里的「安装或修复 Guest Tools」。
-2. 把一台 iPhone 用数据线接到 Windows 主机并解锁。当助手提示可连接时，点击「连接 iPhone」。出现信任提示时，在手机上确认。普通模式的手机会出现在「已连接的 USB 设备」，名称和系统版本需要 macOS 或 Xcode 能读取的配对信息。
-3. 用完点击「释放 iPhone」，等设备从列表消失。Windows 随后可接管它。
-4. 打开助手时会检查一次更新，也可点击右下角「检查更新」。下载中断会自动重试。新版 DMG 经文件大小与 SHA-256 校验后保存到 macOS 虚拟机的桌面。首次保存时，macOS 可能会请求桌面访问权限。打开下载的 DMG 即可更新应用。
-5. 勾选右上角的「登录时自动启动」，下次登录虚拟机的 macOS 时会打开助手。取消勾选可关闭。
-
-![带箭头的虚拟机连接和检查更新示意图](docs/images/assistant-controls.svg)
+1. 在 macOS 虚拟机内打开 `Reims-USB-Passthrough-Assistant-1.6.dmg`，将「USB直通助手」拖到「应用程序」。
+2. 如果虚拟机桌面还没有 `ReimsShare`，在 Windows 的 Reims-Go 启用「Guest Tools 传输服务」，并为这台虚拟机启用「共享文件夹」。再从虚拟机菜单选择「挂载 Guest Tools」，回到助手点击「安装或修复 Guest Tools」。看到 `ReimsShare` 后，按[日常连接](#日常连接)操作。
+3. 打开助手时会检查一次更新，也可点击右下角「检查更新」。新版 DMG 校验后保存到虚拟机桌面，打开 DMG 即可更新应用。
+4. 勾选右上角的「登录时自动启动」，下次登录虚拟机时会打开助手。
 
 ## 3. 在 Xcode 查看真机
 
@@ -60,7 +70,8 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 - **当前 QEMU 缺少 `usb-ip`**。正常关机，在「内核」选用带 QBridge 的运行时，再启动同一台虚拟机。运行中的虚拟机仍使用启动时的运行时。
 - **Windows 插件面板显示 `127.0.0.1:3240` 尚未监听**。按需导出模式只在接入手机时打开该端口。等待客体助手显示控制器就绪，再点「连接 iPhone」。
 - **Windows 未检测到 iPhone**。用支持数据传输的 USB 线连接并解锁，确认 Windows 设备管理器能检测到 iPhone，再在助手中连接。
-- **直通控制器尚未就绪**。检查指定虚拟机的配置和 ReimsShare 是否可读写。详见[排查步骤](docs/build.md#直通控制器尚未就绪)。
+- **直通控制器尚未就绪**。用助手的「打开共享目录」确认 `ReimsShare` 可用，再检查 Windows 的插件和这台虚拟机的首次配置。详见[排查步骤](docs/build.md#直通控制器尚未就绪)。
+- **助手列出手机，访达侧边栏找不到**。在虚拟机内用「访达 → 显示 → 显示边栏」打开边栏，展开「位置」，按提示完成信任。 [Apple 的设备识别说明](https://support.apple.com/zh-cn/108392)
 
 ## iPhone 镜像
 
