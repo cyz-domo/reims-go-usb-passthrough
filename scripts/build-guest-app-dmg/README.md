@@ -1,16 +1,20 @@
 # USB直通助手
 
-在 macOS 虚拟机中打开 `Reims-USB-Passthrough-Assistant-1.6.dmg`，将「USB直通助手」拖到「应用程序」。点击「检查更新」会查找新版 Release，将通过 SHA-256 校验的 DMG 保存到虚拟机桌面。
+在 macOS 虚拟机中打开 `Reims-USB-Passthrough-Assistant-1.6.dmg`，把「USB直通助手」拖到「应用程序」，再从访达的「应用程序」打开。窗口主标题旁显示版本号。[下载 v1.6](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/v1.6)
 
-初次安装 Guest Tools 前，先用 Reims-Go 为这台虚拟机挂载 `REIMSTOOLS`。应用使用该虚拟机的连接配置，DMG 内只包含通用文件。物理 USB 由 Windows 宿主和 Reims 运行时接管。应用读取 macOS 已枚举的设备。
+点「打开共享目录」确认 `ReimsShare` 可用。打不开时，先在 Reims-Go 里给这台虚拟机挂载 Guest Tools，再回助手点「安装或修复 Guest Tools」。它负责剪贴板互通、文件共享和防休眠。[第一次设置助手](../../docs/build.md#首次打开-macos-助手)
 
 ## 连接实体 iPhone
 
-配置并启用 [Reims-Go USB 直通插件](../../plugins/usb-passthrough/README.md) 后，虚拟机启动时 Reims-Go 会准备 USB 控制器。把 iPhone 插到 Windows 主机后，在 USB直通助手点击「连接 iPhone」。用完点击「释放 iPhone」，Windows 会恢复该手机的原驱动配置和 Apple Mobile Device Service。再次连接时直接在助手中操作。
+1. 按首次步骤配置 Windows 和这台虚拟机。打开助手后，确认窗口顶部显示「可在此连接插到 Windows 主机的 iPhone」。[Windows 首次配置](../../docs/build.md#首次配置一键连接)
+2. 把 iPhone 用数据线接到 Windows 并解锁。在助手点「连接 iPhone」，等「已连接的 USB 设备」出现手机，再到虚拟机访达左侧「位置」查看。遇到信任提示时按访达和手机的提示确认。
+3. 用完点「释放 iPhone」，等手机从助手列表消失。下次使用时可以直接在助手里再次连接。[带箭头的连接说明](../../README.md#日常连接)
 
-「已连接的 USB 设备」会随 macOS 的 USB 设备树更新。有可用的 Xcode 设备信息时显示设备名称、型号和系统版本，否则显示 USB 设备类型和虚拟端口。窗口标题旁显示当前安装的助手版本。
+设备列表会自动刷新。取到 Xcode 的设备信息时会显示名称、型号和系统版本。只看到「iPhone」加虚拟 USB 端口时，可以打开访达确认是否已识别并完成信任。[常见连接问题](../../README.md#常见连接问题)
 
-Windows 会话需要 PowerShell 7、带 `usb-ip` 的 Reims QEMU、usbipd-win 的 `state` 命令、应用了 [导出端补丁](../../patches/usbipd-win-transport.patch) 的导出端，以及 [libusb-win32 1.4.0.2 的签名二进制包](https://github.com/mcuee/libusb-win32/releases/tag/release_1.4.0.2)。驱动目录指向包含 `libusb0.inf`、`libusb0.cat` 和 `amd64/libusb0.sys` 的 `bin` 目录。开始时接入一台正常开机的 Apple 移动设备并关闭 Windows 上的手机管理程序。
+## 检查更新
+
+点右下角「检查更新」。发现新版本后，助手将通过 SHA-256 校验的 DMG 保存到虚拟机桌面。打开新 DMG，把里面的助手拖到「应用程序」替换并重新打开。需要登录 macOS 后自动打开助手时，勾选「登录时自动启动」。
 
 
 ## 从源码构建

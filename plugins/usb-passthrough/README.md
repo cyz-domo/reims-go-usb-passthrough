@@ -1,18 +1,12 @@
 # Reims-Go USB 直通
 
-在 Windows 版 Reims-Go v0.2.10-bridge-test.10、v0.2.10 或 v0.2.11 及兼容版本中，打开「插件 → 导入插件」，选择插件 ZIP，按界面提示启用。ZIP 包含原生 Sidecar，启用时 Reims-Go 会显示其哈希和权限。面板出现在「插件 → 已安装」的面板区域。
+以下用已验证的 Windows Reims-Go v0.2.12 举例。打开「插件 → 导入插件」，选择 `0.1.0-beta.6` ZIP，核对 SHA-256 后启用。面板出现在「插件 → 已安装」底部。[下载与导入示意图](../../README.md#1-在-windows-准备-usb-直通)
 
 ## 连接和释放
 
 ### 从 macOS 客体助手连接 iPhone
 
-在 Windows 安装匹配的 USB/IP 导出端和已签名的 libusb-win32 1.4.0.2。用 PowerShell 7 运行 [Set-ReimsIPhoneUsbProfile.ps1](../../scripts/windows-usb/Set-ReimsIPhoneUsbProfile.ps1)，为指定虚拟机配置导出端和驱动目录。
-
-```powershell
-./scripts/windows-usb/Set-ReimsIPhoneUsbProfile.ps1 -DataRoot 'D:\Reims' -VMName 'macos-tahoe' -Exporter 'D:\reims-usb\usbipd.exe' -SignedDriverDirectory 'D:\libusb-win32\bin'
-```
-
-在 Reims-Go 导入并启用插件，确认启动本地 USB 控制器的权限。以管理员权限运行 Reims-Go 并启动配置的虚拟机。运行中的虚拟机可用 `reims-go plugin run reimscommunity.usb-passthrough guest-start vm=macos-tahoe` 初始化。以后在客体助手点「连接 iPhone」或「释放 iPhone」。Windows 只在连接后临时绑定选定手机，释放后可在同一助手窗口再次连接。
+首次配置这台虚拟机后，用管理员权限打开 Reims-Go 并启动虚拟机。以后插上并解锁手机，在 macOS「USB直通助手」点「连接 iPhone」。用完点「释放 iPhone」。遇到控制器尚未就绪，先点「打开共享目录」确认 `ReimsShare` 正常。[首次配置与排查](../../docs/build.md#首次配置一键连接)
 
 ### 从 Reims-Go 面板连接共享设备
 
@@ -25,19 +19,13 @@
 
 ### 导出端与运行时
 
-插件只连接本机回环上的 USB/IP 导出端和所选虚拟机的 QMP 套接字。请用已配置的本地导出端共享要使用的设备。导入插件无需管理员权限。USB 捕获由导出端持有，按端口提供给虚拟机，释放后再恢复给 Windows。已知旧版 VBoxUSB 实现的配置描述符容量有限。涉及恢复模式切换和刷机的测试，应使用已签名且经验证的配套驱动和带拓扑匹配的导出端。
+插件连接本机的 USB/IP 导出端和选定的虚拟机。手动面板只会列出已经由导出端共享的设备。通过客体助手操作时，导出端从点击连接开始工作，释放后将设备交回 Windows。
 
-当前为测试版。设备共享、QEMU 挂接、macOS 识别、访达通信与实际恢复是不同的检查点。访达备份、Xcode、Recovery、DFU、Restore 和 IPSW 刷机需要用连接的设备逐项验证。剪贴板和共享目录通过 Reims-Go 自带的 Guest Tools 提供。
+剪贴板和共享目录通过 Reims-Go 的 Guest Tools 提供。新内核的访达备份、Xcode 调试、Recovery、DFU、Restore 和完整 IPSW 刷机仍待真机测试。[已实测范围](../../README.md#已实测范围)
 
 ## 构建
 
-在 Reims-Go 源码根目录运行。需要 Node.js、Go 1.26 和可执行 `plugin pack` 的 Reims-Go。
-
-```powershell
-pwsh -File scripts/build-usb-plugin.ps1 -ReimsGoExe C:\path\reims-go.exe -OutputPath .\Reims-USB-Passthrough.zip
-```
-
-插件 ZIP 由 Reims-Go 生成并附带 `SHA256SUMS`。包内只有插件面板、Sidecar 和许可证。QEMU、导出端和 Windows USB 驱动分别编译和部署。
+在兼容的 Reims-Go 源码上构建。需要 Go 1.26、Node.js、PowerShell 7，以及支持 `plugin pack` 的 Reims-Go。[完整构建步骤和校验命令](../../docs/build.md#构建-windows-插件-zip)
 
 ## 移除
 

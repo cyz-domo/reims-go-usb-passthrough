@@ -1,13 +1,20 @@
-# 构建与配置
+# 配置与构建
 
-这里提供 Reims-Go 插件、客体助手和配套补丁。源码可以叠加到固定版本的 Reims-Go 构建 ZIP。使用物理 USB 还需要带 QBridge 的 Reims vGPU 运行时、USB/IP 导出端和官方签名过滤器。
+从现有 macOS 虚拟机开始配置即可。平时连接和释放手机的操作见项目首页。[带箭头的日常连接图](../README.md#日常连接)
 
 ## 首次配置一键连接
 
-1. 正常关闭现有虚拟机，在 Windows 的 Reims-Go 用「内核 → 导入运行时包」选择 [`reims-runtime-win-x64-2df30ff-usb2.zip`](#构建-usb-运行时-2df30ff-usb2)，然后点「使用」，确认当前运行时为 `2df30ff-usb2`。需要核实时，用该运行时的 QEMU 执行 `qemu-system-x86_64.exe -device usb-ip,help`。
-2. 在 Reims-Go 的「插件 → 导入插件」选择 [Windows 插件 `0.1.0-beta.6` ZIP](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/usb-plugin-v0.1.0-beta.6)，确认 SHA-256 并启用「USB 直通」。
-3. 安装官方 [usbipd-win](https://github.com/dorssel/usbipd-win/releases)，保留 Windows 的 USB 设备枚举组件。关闭正在使用手机的 Windows 管理程序，确保 USB/IP 服务和 3240 端口没有别的导出会话。获取[配套导出端](#构建-usbip-导出端)及 [libusb-win32 1.4.0.2 官方签名包](https://github.com/mcuee/libusb-win32/releases/tag/release_1.4.0.2)。解压 libusb-win32，使用包含 `libusb0.inf`、`libusb0.cat` 和 `amd64/libusb0.sys` 的 `bin` 目录。
-4. 从本仓库源码目录打开 PowerShell 7，按自己的 Reims-Go 数据目录、虚拟机名和文件路径填写下列参数。若导出端使用独立的 .NET 运行时目录，增加 `-DotNetRoot`，指向含 `shared` 目录的 .NET 根目录。
+1. **装内核和插件。** 正常关闭虚拟机。在 Windows 的 Reims-Go 打开「内核 → 导入运行时包」，选 `reims-runtime-win-x64-2df30ff-usb2.zip`，点「使用」并核对当前运行时。再打开「插件 → 导入插件」，选择 `0.1.0-beta.6` ZIP，核对 SHA-256 后启用「USB 直通」。[内核构建](#构建-usb-运行时-2df30ff-usb2) · [下载插件](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/usb-plugin-v0.1.0-beta.6)
+2. **准备 Windows 组件。** 安装官方 usbipd-win 用于查询 Windows USB 设备，再按下文构建本项目的配套导出端，用来接管手机。解压 libusb-win32 1.4.0.2 的官方签名包，保留 `bin` 目录及其中的 `libusb0.inf`、`libusb0.cat` 和 `amd64/libusb0.sys`。[官方 usbipd-win](https://github.com/dorssel/usbipd-win/releases) · [构建配套导出端](#构建-usbip-导出端) · [签名驱动包](https://github.com/mcuee/libusb-win32/releases/tag/release_1.4.0.2)
+3. **填写配置。** 在解压后的项目源码目录打开 PowerShell 7，把下面命令中的名字和路径换成自己的。路径保留引号。控制器会在 USB 会话期间临时为选中的手机使用签名驱动。
+
+| 命令参数 | 怎么填 |
+| --- | --- |
+| `-DataRoot` | Reims-Go「设置」中的数据目录。这个文件夹下面应有 `runtimes` 和 `data`。 |
+| `-VMName` | Reims-Go 左侧显示的现有虚拟机名，例如 `macos-tahoe`。 |
+| `-Exporter` | 步骤 2 中自己构建的 `usbipd.exe` 的完整路径。保留同一目录里的其他构建文件。 |
+| `-SignedDriverDirectory` | 签名驱动解压后的 `bin` 文件夹路径。 |
+| `-DotNetRoot` | 仅在使用单独的 .NET 运行时目录时填写，指向含 `shared` 子目录的 .NET 根目录。 |
 
 ```powershell
 ./scripts/windows-usb/Set-ReimsIPhoneUsbProfile.ps1 `
@@ -17,38 +24,41 @@
   -SignedDriverDirectory 'D:\reims-usb\libusb-win32-bin-1.4.0.2\bin'
 ```
 
-此步骤在 Reims-Go 的插件数据目录保存该虚拟机的配置。用管理员权限运行 Reims-Go 后启动虚拟机，插件会准备控制器。连接时 Windows 会临时为这台手机加载过滤器。点击「释放 iPhone」后，控制器清理该会话的 USB 路由、过滤器和导出端，并恢复此前运行的 Apple Mobile Device Service。
+4. **启动原来的虚拟机。** 配置命令执行成功后会显示 `iphone-虚拟机名.json` 的路径。以管理员身份打开 Reims-Go，启动刚配置的虚拟机，再按「首次打开 macOS 助手」操作。如果 Windows 手机管理软件正在使用 iPhone，先退出该软件。用完在虚拟机助手点「释放 iPhone」，等设备从助手列表消失，Windows 就可以重新接管。
 
 ### 更新已有的 USB 直通配置
 
-1. 在客体助手中释放 iPhone，正常关闭原虚拟机。
-2. 导入并选用 `2df30ff-usb2`，保留之前的运行时供回退。
-3. 使用本仓库新版 `scripts/windows-usb/` 中的配置脚本，填写首次配置时相同的虚拟机名、导出端和签名驱动路径。重新运行脚本会更新插件使用的控制器。用管理员权限启动 Reims-Go，再启动原虚拟机。
+1. 手机已接入时先点「释放 iPhone」，再正常关闭虚拟机。如果虚拟机已挂起，先用原来的内核恢复，再正常关机。
+2. 在「内核」导入 `2df30ff-usb2` 并点「使用」。保留旧内核。备份数据目录下的 `plugins/data/reimscommunity.usb-passthrough/iphone-虚拟机名.json`，例如 `iphone-macos-tahoe.json`。
+3. 运行新版 `scripts/windows-usb/Set-ReimsIPhoneUsbProfile.ps1`，使用原来的虚拟机名、导出端和签名驱动路径。这一步会更新同一台虚拟机使用的控制器。用管理员权限打开 Reims-Go，启动原虚拟机，在助手顶部核对控制器状态。已装当前 `beta.6` 插件和 `v1.6` 助手时可以继续使用。
 
-控制器限定在首次捕获的物理 USB 端口内重连，并识别该端口的常见 Apple Recovery 和 DFU 产品 ID。测试模式切换时，保持手机接在原端口。已通过模拟切换测试，Recovery、DFU 与完整恢复仍待真机验证。
+**回退。** 释放手机并正常关机。在「内核」选回升级前的运行时，再换回刚备份的 `iphone-虚拟机名.json`，然后启动同一台虚拟机。
+
+测试模式切换时，保持手机接在原来的电脑 USB 口。控制器会在该端口重新捕获常见的 Apple Recovery 和 DFU 设备。模拟切换已通过，真机 Recovery、DFU 与完整恢复仍待验证。
 
 ### 首次打开 macOS 助手
 
-1. 在 macOS 虚拟机中打开 `Reims-USB-Passthrough-Assistant-1.6.dmg`，将「USB直通助手」拖到「应用程序」。已有旧款「Reims Guest Assistant」时，退出旧助手再打开新名称的应用。
-2. 如果虚拟机桌面还没有 `ReimsShare`，在 Reims-Go 的「插件」页启用「Guest Tools 传输服务」，在这台虚拟机的设置里启用「共享文件夹」，再选择「挂载 Guest Tools」。看到 `REIMSTOOLS` 工具盘后，在助手点「安装或修复 Guest Tools」。
-3. 点助手里的「打开共享目录」，确认能打开 `ReimsShare`。窗口提示「可在此连接插到 Windows 主机的 iPhone」后，就可以按[日常连接步骤](../README.md#日常连接)接手机。
+1. 在 macOS 虚拟机中打开 `Reims-USB-Passthrough-Assistant-1.6.dmg`，把「USB直通助手」拖到「应用程序」，再从「应用程序」打开。已有旧款「Reims Guest Assistant」时，先退出旧助手。
+2. 点「打开共享目录」。能打开 `ReimsShare` 就继续下一步。打不开时，在 Windows 的 Reims-Go「插件」页启用「Guest Tools 传输服务」，在这台虚拟机的设置中启用「共享文件夹」，然后用虚拟机菜单「挂载 Guest Tools」。在 macOS 看到 `REIMSTOOLS` 后，回助手点「安装或修复 Guest Tools」，再检查共享目录。安装好后可以在 Windows 和 macOS 之间复制文本和截图，也可以通过 `ReimsShare` 传文件。
+3. 点「检查 USB 与网络」。看到「可在此连接插到 Windows 主机的 iPhone」后，就可以连接手机。[带箭头的连接步骤](../README.md#日常连接)
+
+可以先用文本检查两端互通。在 Windows 复制一行测试文字，到虚拟机的「文本编辑」粘贴，然后从虚拟机复制另一行回 Windows 粘贴。在 `ReimsShare` 打开一个测试文件，修改并保存后，在 Windows 一侧确认能读到新内容。
 
 ### 直通控制器尚未就绪
 
-- 确认当前的虚拟机就是配置脚本使用的 VM，ReimsShare 能打开并读写，插件已启用。
-- 检查运行时是否能报告 `usb-ip`，确认启动 Reims-Go 的进程具有 Windows 管理员权限。相关控制器日志位于 Reims-Go 数据目录中的 `plugins/logs/reimscommunity.usb-passthrough.log`。
-- 已启动的虚拟机可以在管理员 PowerShell 中运行一次以下命令。用真实的 Reims-Go 数据目录和实际的 EXE 路径替换示例。
+1. 先在助手点「打开共享目录」。打不开时按上一步修复 Guest Tools，再检查是否能用 `ReimsShare` 传一个普通测试文件。
+2. 在 Windows 核对 Reims-Go 已启用「USB 直通」，这台虚拟机的名字与配置命令一致。确认 Reims-Go 以管理员身份运行，并且「内核」选中了 `2df30ff-usb2`。切换内核要先正常关机，再启动才会生效。
+3. 虚拟机已经运行时，可以在管理员 PowerShell 中重新初始化控制器。把示例中的 EXE 路径、数据目录和虚拟机名换成自己的。
 
 ```powershell
-$env:REIMS_GO_DATA_ROOT = 'D:\Reims-GoData'
-& 'D:\Reims-Go\reims-go.exe' plugin run reimscommunity.usb-passthrough guest-start vm=macos-tahoe
+& 'D:\Reims-Go\reims-go.exe' --data-root 'D:\Reims-GoData' plugin run reimscommunity.usb-passthrough guest-start 'vm=macos-tahoe'
 ```
 
-- 在客体窗口状态显示就绪后点「连接 iPhone」。已有安装可按[更新步骤](#更新已有的-usb-直通配置)刷新控制器脚本。
+状态就绪后再点「连接 iPhone」。需要进一步定位时，在 Reims-Go 数据目录下查看 `plugins/logs/reimscommunity.usb-passthrough.log`。排查现有安装可以先核对控制器脚本是否已按新版刷新。[刷新控制器](#更新已有的-usb-直通配置)
 
 ### 卸载
 
-在助手内释放 iPhone，停止该虚拟机，再从 Reims-Go 的「插件」页移除 USB 直通插件。若要一并清除该插件的每台 VM 配置，使用 Reims-Go 的 `plugin remove --purge` 选项。在 macOS 中可将「USB直通助手」从「应用程序」移到废纸篓。
+在助手内释放 iPhone，正常关闭虚拟机，再从 Reims-Go 的「插件」页移除 USB 直通插件。需要一并清除插件为各台虚拟机保存的配置时，可用 Reims-Go 的 `plugin remove --purge` 选项。在 macOS 中可以将「USB直通助手」从「应用程序」移到废纸篓。
 
 ## 构建 Windows 插件 ZIP
 
