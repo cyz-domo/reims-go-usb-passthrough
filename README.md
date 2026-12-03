@@ -4,20 +4,24 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 
 创建虚拟机和安装 macOS 的步骤见 [Reims-Go 原项目](https://github.com/Nwflower/Reims-Go)。
 
-## 下载
+## 下载与获取
 
-| 文件 | 用途 |
-| --- | --- |
-| `reimscommunity.usb-passthrough-0.1.0-beta.6.zip` | 在 Windows 的 Reims-Go 中导入 |
-| `Reims-USB-Passthrough-Assistant-1.6.dmg` | 在 macOS 虚拟机中安装 USB直通助手 |
-| `SHA256SUMS.txt` | 校验下载包 |
+| 组件 | 版本 | 获取方式和用途 |
+| --- | --- | --- |
+| Reims-Go Windows 客户端 | v0.2.12（验证版本） | [官方发布](https://github.com/Nwflower/Reims-Go/releases/tag/v0.2.12)，在 Windows 管理虚拟机 |
+| Windows x64 USB 运行时 | `2df30ff-usb1` | [运行时构建工具和步骤](docs/build.md#构建-usb-运行时-2df30ff-usb1)，生成 `reims-runtime-win-x64-2df30ff-usb1.zip` 后从「内核」导入 |
+| Windows USB 直通插件 | `0.1.0-beta.6` | [下载插件 ZIP](https://github.com/mango6i/reims-go-usb-passthrough/releases/download/usb-plugin-v0.1.0-beta.6/reimscommunity.usb-passthrough-0.1.0-beta.6.zip) · [SHA-256](https://github.com/mango6i/reims-go-usb-passthrough/releases/download/usb-plugin-v0.1.0-beta.6/SHA256SUMS.txt)，从「插件」导入 |
+| macOS USB直通助手 | `1.6` | [下载助手 DMG](https://github.com/mango6i/reims-go-usb-passthrough/releases/download/v1.6/Reims-USB-Passthrough-Assistant-1.6.dmg) · [SHA-256](https://github.com/mango6i/reims-go-usb-passthrough/releases/download/v1.6/SHA256SUMS.txt)，在 macOS 虚拟机内安装 |
+| USB/IP 导出端和 Windows 过滤器 | 配置时准备 | [导出端构建和签名驱动获取](docs/build.md#首次配置一键连接)，用于将选定的物理 USB 设备交给运行时 |
 
-[下载 Windows 插件](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/usb-plugin-v0.1.0-beta.6) · [下载 macOS USB直通助手 v1.6](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/v1.6)
+`2df30ff-usb1` 由本项目基于官方 `2df30ff` 重编，加入 QBridge 的 `usb-ip` 支持，并保留 WHPX 和 Reims vGPU。仓库提供构建脚本和补丁。QBridge 整库的再分发许可待确认，包含该库的运行时 ZIP 由使用者本地构建。
+
+[下载项目源码和构建工具](https://github.com/mango6i/reims-go-usb-passthrough/archive/refs/heads/main.zip)
 
 ## 1. 在 Windows 准备 USB 直通
 
-1. 准备 Windows x64 和 Reims-Go v0.2.11 或兼容版本。原版稳定运行时 `2df30ff` 缺少 `usb-ip`。请按说明准备[带 QBridge 的运行时包](docs/build.md#构建带-qbridge-的运行时)。
-2. 正常关闭现有虚拟机，在「内核 → 导入运行时包」导入并选用该运行时。若虚拟机处于挂起状态，先用原运行时恢复，再关机。使用新运行时中的 `qemu-system-x86_64.exe -device usb-ip,help` 确认能列出 `usb-ip` 的属性。
+1. 准备 Windows x64、Reims-Go v0.2.11 或兼容版本，以及上表的 `2df30ff-usb1` 运行时包。原版稳定运行时 `2df30ff` 缺少 `usb-ip`。
+2. 正常关闭现有虚拟机，在「内核 → 导入运行时包」导入 ZIP，然后选择「使用」，确认当前运行时为 `2df30ff-usb1`。若虚拟机处于挂起状态，先用创建该状态的运行时恢复，再关机。需要回退时，从「内核」切回原运行时后启动同一台虚拟机。
 3. 打开 Reims-Go 的「插件 → 导入插件」，选择 Release 中的 ZIP。启用插件时，Reims-Go 会列出原生程序的 SHA-256 和启动本地控制器所需的权限。
 4. 首次使用时，按[一键连接配置说明](docs/build.md#首次配置一键连接)为这台虚拟机准备 USB/IP 导出端和已签名的 libusb-win32 驱动。以管理员身份运行 Reims-Go 并启动同一台虚拟机。
 
@@ -49,7 +53,7 @@ Reims-Go 的 Windows USB 直通插件和配套的 macOS「USB直通助手」。�
 | iPhone X | 16.6（20G75） | 接入、释放和重连，访达和爱思助手识别，Xcode 26.5 报告设备可用 |
 | iPhone 14 Pro Max | 27.0.1 | 客体助手列出手机，访达显示设备管理页面 |
 
-访达备份与恢复、完整 IPSW 恢复、Recovery/DFU 自动重连、签名安装和 LLDB 调试待实机验收。
+`2df30ff-usb1` 已通过运行时导入、WHPX 启动、USB 控制/批量传输及模拟设备重枚举测试。新运行时上的访达与 Xcode 连接、访达备份与恢复、Recovery/DFU 自动重连、完整 IPSW 恢复、签名安装和 LLDB 调试仍待实机验收。
 
 ## 常见连接问题
 
