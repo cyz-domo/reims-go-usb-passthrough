@@ -55,7 +55,7 @@ try {
     $route = Get-USBRoute $reader $writer
 
     if ($Command -eq 'attach') {
-        if ($route -or $Port -notin (1..65535) -or $Bus -notmatch '^[1-9][0-9]?-[1-9][0-9]?$') {
+        if ($route -or $Port -lt 1 -or $Port -gt 65535 -or $Bus -notmatch '^[1-9][0-9]?-[1-9][0-9]?$') {
             throw 'The route already exists or its USB/IP address is invalid.'
         }
         if (!(Invoke-Qmp $reader $writer 'query-status').running) { throw 'The existing VM is not running.' }
@@ -69,6 +69,15 @@ try {
     if ($Command -eq 'detach' -and $route) {
         if ($route.'tcp-port' -ne $Port -or $route.busid -ne $Bus) { throw 'A different session owns this USB route.' }
         Invoke-Qmp $reader $writer 'device_del' @{id=$id} | Out-Null
+        $deadline = [DateTime]::UtcNow.AddSeconds(3)
+        do {
+            $route = Get-USBRoute $reader $writer
+            if (!$route -or $route.'tcp-port' -ne $Port -or $route.busid -ne $Bus) { break }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($route -and $route.'tcp-port' -eq $Port -and $route.busid -eq $Bus) {
+            throw 'QEMU accepted USB removal, but the route is still present.'
+        }
         $route = $null
     }
     ConvertTo-Json -InputObject $route -Compress

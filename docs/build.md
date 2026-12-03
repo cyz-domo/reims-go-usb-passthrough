@@ -4,7 +4,7 @@
 
 ## 首次配置一键连接
 
-1. 正常关闭现有虚拟机，在 Windows 的 Reims-Go 用「内核 → 导入运行时包」选择 [`reims-runtime-win-x64-2df30ff-usb1.zip`](#构建-usb-运行时-2df30ff-usb1)，然后点「使用」，确认当前运行时为 `2df30ff-usb1`。需要核实时，用该运行时的 QEMU 执行 `qemu-system-x86_64.exe -device usb-ip,help`。
+1. 正常关闭现有虚拟机，在 Windows 的 Reims-Go 用「内核 → 导入运行时包」选择 [`reims-runtime-win-x64-2df30ff-usb2.zip`](#构建-usb-运行时-2df30ff-usb2)，然后点「使用」，确认当前运行时为 `2df30ff-usb2`。需要核实时，用该运行时的 QEMU 执行 `qemu-system-x86_64.exe -device usb-ip,help`。
 2. 在 Reims-Go 的「插件 → 导入插件」选择 [Windows 插件 `0.1.0-beta.6` ZIP](https://github.com/mango6i/reims-go-usb-passthrough/releases/tag/usb-plugin-v0.1.0-beta.6)，确认 SHA-256 并启用「USB 直通」。
 3. 安装官方 [usbipd-win](https://github.com/dorssel/usbipd-win/releases)，保留 Windows 的 USB 设备枚举组件。关闭正在使用手机的 Windows 管理程序，确保 USB/IP 服务和 3240 端口没有别的导出会话。获取[配套导出端](#构建-usbip-导出端)及 [libusb-win32 1.4.0.2 官方签名包](https://github.com/mcuee/libusb-win32/releases/tag/release_1.4.0.2)。解压 libusb-win32，使用包含 `libusb0.inf`、`libusb0.cat` 和 `amd64/libusb0.sys` 的 `bin` 目录。
 4. 从本仓库源码目录打开 PowerShell 7，按自己的 Reims-Go 数据目录、虚拟机名和文件路径填写下列参数。若导出端使用独立的 .NET 运行时目录，增加 `-DotNetRoot`，指向含 `shared` 目录的 .NET 根目录。
@@ -18,6 +18,14 @@
 ```
 
 此步骤在 Reims-Go 的插件数据目录保存该虚拟机的配置。用管理员权限运行 Reims-Go 后启动虚拟机，插件会准备控制器。连接时 Windows 会临时为这台手机加载过滤器。点击「释放 iPhone」后，控制器清理该会话的 USB 路由、过滤器和导出端，并恢复此前运行的 Apple Mobile Device Service。
+
+### 更新已有的 USB 直通配置
+
+1. 在客体助手中释放 iPhone，正常关闭原虚拟机。
+2. 导入并选用 `2df30ff-usb2`，保留之前的运行时供回退。
+3. 使用本仓库新版 `scripts/windows-usb/` 中的配置脚本，填写首次配置时相同的虚拟机名、导出端和签名驱动路径。重新运行脚本会更新插件使用的控制器。用管理员权限启动 Reims-Go，再启动原虚拟机。
+
+控制器限定在首次捕获的物理 USB 端口内重连，并识别该端口的常见 Apple Recovery 和 DFU 产品 ID。测试模式切换时，保持手机接在原端口。已通过模拟切换测试，Recovery、DFU 与完整恢复仍待真机验证。
 
 ### 首次打开 macOS 助手
 
@@ -36,7 +44,7 @@ $env:REIMS_GO_DATA_ROOT = 'D:\Reims-GoData'
 & 'D:\Reims-Go\reims-go.exe' plugin run reimscommunity.usb-passthrough guest-start vm=macos-tahoe
 ```
 
-- 在客体窗口状态显示就绪后点「连接 iPhone」。如果要更新现有的控制器脚本，释放 iPhone 后重新运行配置脚本，再从 Reims-Go 停止并启动同一台虚拟机。
+- 在客体窗口状态显示就绪后点「连接 iPhone」。已有安装可按[更新步骤](#更新已有的-usb-直通配置)刷新控制器脚本。
 
 ### 卸载
 
@@ -95,9 +103,9 @@ try {
 
 将配置脚本的 `-Exporter` 指向构建输出的 `Usbipd/bin/x64/Release/net11.0/usbipd.exe`，保留同目录依赖。控制器只临时使用微软签名的原始 libusb-win32 包。
 
-## 构建 USB 运行时 2df30ff-usb1
+## 构建 USB 运行时 2df30ff-usb2
 
-`2df30ff-usb1` 是本项目基于官方 Windows x64 运行时 `2df30ff` 编译的 USB 版。默认运行时 `2df30ff` 用作构建输入，生成的运行时使用独立的版本号和挂起兼容标识。构建脚本只向新工作目录写入文件，可以用已安装的 `2df30ff` 目录作为只读输入。
+`2df30ff-usb2` 是本项目基于官方 Windows x64 运行时 `2df30ff` 编译的 USB 版。默认运行时 `2df30ff` 用作构建输入，生成的运行时使用独立的版本号和挂起兼容标识。构建脚本只向新工作目录写入文件，可以用已安装的 `2df30ff` 目录作为只读输入。
 
 | 组件 | 固定提交或校验值 |
 | --- | --- |
@@ -120,20 +128,24 @@ bash scripts/build-usb-runtime-2df30ff.sh \
   /d/reims-build/reims-runtime-src-2df30ff.tar.zst \
   /d/Reims-GoData/runtimes/2df30ff \
   /d/reims-build/qbridge \
-  /d/reims-build/2df30ff-usb1
+  /d/reims-build/2df30ff-usb2
 ```
 
 脚本校验官方源码、检查基础运行时及 QBridge 的版本，运行 QBridge 测试，编译带 WHPX 和 Reims vGPU 的原生 QEMU，并检查打包输入中的 `usb-ip`、`reims-graphics-pci` 和 WHPX。成功后在工作目录的 `dist` 生成以下文件。
 
 | 文件 | 用途 |
 | --- | --- |
-| `reims-runtime-win-x64-2df30ff-usb1.zip` | 在 Reims-Go 的「内核 → 导入运行时包」中选择，确认当前运行时变为 `2df30ff-usb1` |
-| `reims-runtime-src-2df30ff-usb1.tar.gz` | 保存本地构建对应的源码和补丁 |
+| `reims-runtime-win-x64-2df30ff-usb2.zip` | 在 Reims-Go 的「内核 → 导入运行时包」中选择，确认当前运行时变为 `2df30ff-usb2` |
+| `reims-runtime-src-2df30ff-usb2.tar.gz` | 保存本地构建对应的源码和补丁 |
 | `SHA256SUMS.txt` | 校验上述两个包 |
 
 回退时先在助手中释放 iPhone，再正常关闭将要切换的虚拟机，在「内核」选回 `2df30ff` 或之前用过的运行时。曾挂起的虚拟机要用创建挂起状态的运行时恢复，然后关机切换。
 
 QBridge 的 QEMU 适配器声明 MIT，整库的再分发许可待确认。仓库公开的是本项目的脚本和补丁，运行时 ZIP 及对应源码由脚本在本地生成。[第三方来源](../NOTICE.md)
+
+### 构建 USB 运行时 2df30ff-usb1
+
+旧发布页曾指向 `2df30ff-usb1`。新安装请使用[当前构建步骤](#构建-usb-运行时-2df30ff-usb2)。已有 `2df30ff-usb1` 可保留用于回退。
 
 ## 构建带 QBridge 的运行时
 

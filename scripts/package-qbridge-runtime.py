@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import zipfile
 
 
@@ -80,10 +81,22 @@ def package(args):
         if not required.is_file():
             raise FileNotFoundError(required)
 
-    args.output.mkdir(parents=True, exist_ok=False)
+    output = args.output.absolute()
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as workspace:
+        work = Path(workspace) / "release"
+        work.mkdir()
+        archive_name = package_contents(args, work, manifest, base_manifest)
+        work.rename(output)
+    print(output / archive_name)
+
+
+def package_contents(args, output, manifest, base_manifest):
     bundle_name = f"reims-runtime-win-x64-{args.release_id}"
     source_name = f"reims-runtime-src-{args.release_id}.tar.gz"
-    stage = args.output / bundle_name
+    stage = output / bundle_name
     shutil.copytree(args.base, stage)
     shutil.copytree(args.runtime / "bin", stage / "qemu/bin", dirs_exist_ok=True)
     if args.reims_release_source:
@@ -111,7 +124,7 @@ def package(args):
         shutil.copy2(source, stage / "patches" / source.name)
         manifest.setdefault("patches", []).append({"name": source.name, "target": target, "sha256": sha256(source)})
 
-    source_path = args.output / source_name
+    source_path = output / source_name
     with tarfile.open(source_path, "w:gz", compresslevel=3) as bundle:
         add_sources(bundle, args)
         for path in files_under(stage / "patches"):
@@ -133,7 +146,7 @@ def package(args):
         license="See bundled and upstream component license notices",
         source_package=source_name,
         qbridge_commit=args.qbridge_commit,
-        base_runtime=base_id,
+        base_runtime=manifest["commit"],
         suspend_compat_id=args.release_id,
         built_at=datetime.now(timezone.utc).isoformat(),
     )
@@ -157,15 +170,15 @@ def package(args):
         manifest["raw_bytes"] = total_bytes
     manifest_path.write_bytes(raw)
 
-    archive = args.output / (bundle_name + ".zip")
+    archive = output / (bundle_name + ".zip")
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as bundle:
         for path in files_under(stage):
-            bundle.write(path, path.relative_to(args.output).as_posix())
-    (args.output / "SHA256SUMS.txt").write_text(
+            bundle.write(path, path.relative_to(output).as_posix())
+    (output / "SHA256SUMS.txt").write_text(
         f"{sha256(archive)}  {archive.name}\n{sha256(source_path)}  {source_path.name}\n",
         encoding="utf-8",
     )
-    print(archive)
+    return archive.name
 
 
 def main():

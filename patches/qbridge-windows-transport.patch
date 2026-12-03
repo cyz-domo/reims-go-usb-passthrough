@@ -1,5 +1,24 @@
+diff --git a/include/qbridge/qbridge.h b/include/qbridge/qbridge.h
+index 67465bf..a1f2a28 100644
+--- a/include/qbridge/qbridge.h
++++ b/include/qbridge/qbridge.h
+@@ -166,10 +166,14 @@ QB_API qb_result qb_session_open(const qb_session_config *config,
+                                  void *opaque,
+                                  qb_session **out_session);
+ QB_API void qb_session_close(qb_session *session);
++/* Keep an accepted transfer valid until its completion callback, including on disconnect. */
+ QB_API qb_result qb_session_submit(qb_session *session, qb_transfer *transfer,
+                                    uint32_t *out_id);
+ QB_API qb_result qb_session_cancel(qb_session *session, uint32_t transfer_id);
+ QB_API int qb_session_connected(const qb_session *session);
++/* Hold this lock while reading borrowed device and descriptor data across reconnects. */
++QB_API void qb_session_lock_metadata(qb_session *session);
++QB_API void qb_session_unlock_metadata(qb_session *session);
+ QB_API const qb_device_info *qb_session_device(const qb_session *session);
+ QB_API const qb_descriptor_cache *qb_session_descriptors(const qb_session *session);
+ QB_API qb_result qb_session_configuration(const qb_session *session,
 diff --git a/qemu/hw/usb/dev-usbip.c b/qemu/hw/usb/dev-usbip.c
-index 9f9fd0d..0379ea4 100644
+index 9f9fd0d..789f736 100644
 --- a/qemu/hw/usb/dev-usbip.c
 +++ b/qemu/hw/usb/dev-usbip.c
 @@ -23,6 +23,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(USBIPDevice, USB_IP_DEVICE)
@@ -46,24 +65,40 @@ index 9f9fd0d..0379ea4 100644
          (r->request >> 8) != 0xa1 ||
          (r->request & 0xff) < 0x81 || (r->request & 0xff) > 0x87 ||
          (r->value >> 8) < 1 || (r->value >> 8) > 2 ||
-@@ -185,10 +192,11 @@ static void usb_ip_quirk_uvc_control_out(USBIPRequest *r)
- static const uint8_t *usb_ip_find_config(USBIPDevice *s, uint8_t value,
-                                          size_t *length)
+@@ -182,82 +189,34 @@ static void usb_ip_quirk_uvc_control_out(USBIPRequest *r)
+                   s->busid, s->uvc_safe_frame);
+ }
+ 
+-static const uint8_t *usb_ip_find_config(USBIPDevice *s, uint8_t value,
+-                                         size_t *length)
++static uint8_t *usb_ip_copy_config(USBIPDevice *s, uint8_t value, size_t *length)
  {
 -    const qb_device_info *device = qb_session_device(s->session);
-+    const qb_descriptor_cache *cache = qb_session_descriptors(s->session);
-+    uint8_t count = cache && cache->device_length >= 18 ? cache->device[17] : 0;
-     uint8_t i;
- 
+-    uint8_t i;
+-
 -    for (i = 0; device && i < device->num_configurations; ++i) {
++    uint8_t *matched = NULL;
++    const qb_descriptor_cache *cache;
++    uint8_t count, i;
++
++    qb_session_lock_metadata(s->session);
++    cache = qb_session_descriptors(s->session);
++    count = cache->device_length >= 18 ? cache->device[17] : 0;
 +    for (i = 0; i < count; ++i) {
          const uint8_t *data;
          size_t size;
  
-@@ -201,59 +209,6 @@ static const uint8_t *usb_ip_find_config(USBIPDevice *s, uint8_t value,
-     return NULL;
- }
- 
+         if (qb_session_configuration(s->session, i, &data, &size) == QB_OK &&
+             size >= 9 && data[1] == USB_DT_CONFIG && data[5] == value) {
+             *length = size;
+-            return data;
++            matched = g_memdup2(data, size);
++            break;
+         }
+     }
+-    return NULL;
+-}
+-
 -static bool usb_ip_string_descriptor(const qb_descriptor_cache *cache,
 -                                     uint8_t index, uint8_t *data,
 -                                     size_t requested, size_t *actual)
@@ -115,29 +150,74 @@ index 9f9fd0d..0379ea4 100644
 -    g_free(utf16);
 -    *actual = MIN(requested, total);
 -    return true;
--}
--
++    qb_session_unlock_metadata(s->session);
++    return matched;
+ }
+ 
  static void usb_ip_update_endpoints(USBIPDevice *s)
  {
      USBDevice *dev = USB_DEVICE(s);
-@@ -365,6 +320,64 @@ static void usb_ip_apply_control_state(USBIPRequest *r)
+-    const uint8_t *config;
++    g_autofree uint8_t *config = NULL;
+     size_t length, offset;
+     int selected_interface = -1;
+     bool selected_alt = false;
+@@ -270,7 +229,7 @@ static void usb_ip_update_endpoints(USBIPDevice *s)
+     if (!dev->configuration) {
+         return;
+     }
+-    config = usb_ip_find_config(s, dev->configuration, &length);
++    config = usb_ip_copy_config(s, dev->configuration, &length);
+     if (!config) {
+         return;
+     }
+@@ -324,7 +283,7 @@ static void usb_ip_apply_control_state(USBIPRequest *r)
+ {
+     USBIPDevice *s = r->owner;
+     USBDevice *dev = USB_DEVICE(s);
+-    const uint8_t *config;
++    g_autofree uint8_t *config = NULL;
+     size_t config_length;
+ 
+     if (r->completion.status != 0) {
+@@ -342,8 +301,7 @@ static void usb_ip_apply_control_state(USBIPRequest *r)
+         memset(dev->altsetting, 0, sizeof(dev->altsetting));
+         dev->ninterfaces = 0;
+         if (dev->configuration) {
+-            config = usb_ip_find_config(s, dev->configuration,
+-                                        &config_length);
++            config = usb_ip_copy_config(s, dev->configuration, &config_length);
+             if (config && config_length >= 9) {
+                 dev->ninterfaces = MIN(config[4], USB_MAX_INTERFACES);
+             }
+@@ -365,6 +323,74 @@ static void usb_ip_apply_control_state(USBIPRequest *r)
      }
  }
  
 +/* usbipd-win exports its Windows device instance ID in the USB/IP path.
 + * Select the limit using the speed reported by the exporter.
 + */
-+static size_t usb_ip_bulk_read_size(const qb_device_info *info,
++static size_t usb_ip_bulk_read_size(USBIPDevice *s,
 +                                    const USBPacket *packet, size_t length)
 +{
 +    size_t limit;
++    const qb_device_info *info;
++    bool windows_exporter;
++    qb_speed speed;
 +
-+    if (!info || g_ascii_strncasecmp(info->path, "USB\\", 4) ||
-+        packet->ep->pipeline || packet->stream ||
++    if (packet->ep->pipeline || packet->stream ||
 +        packet->ep->max_packet_size <= 0) {
 +        return length;
 +    }
-+    switch (info->speed) {
++    qb_session_lock_metadata(s->session);
++    info = qb_session_device(s->session);
++    windows_exporter = g_ascii_strncasecmp(info->path, "USB\\", 4) == 0;
++    speed = info->speed;
++    qb_session_unlock_metadata(s->session);
++    if (!windows_exporter) {
++        return length;
++    }
++    switch (speed) {
 +    case QB_SPEED_FULL:
 +    case QB_SPEED_HIGH:
 +        limit = 4u * 1024 * 1024;
@@ -185,7 +265,7 @@ index 9f9fd0d..0379ea4 100644
  static void usb_ip_request_bh(void *opaque)
  {
      USBIPRequest *r = opaque;
-@@ -374,10 +387,21 @@ static void usb_ip_request_bh(void *opaque)
+@@ -374,10 +400,21 @@ static void usb_ip_request_bh(void *opaque)
  
      qemu_mutex_lock(&s->lock);
      packet = r->packet;
@@ -208,7 +288,31 @@ index 9f9fd0d..0379ea4 100644
          usb_ip_quirk_uvc_payload(r);
          packet->status = usb_ip_status(r->completion.status);
          packet->actual_length = 0;
-@@ -429,24 +453,36 @@ static void usb_ip_connection_bh(void *opaque)
+@@ -424,29 +461,58 @@ static void usb_ip_completion(qb_session *session,
+     qemu_mutex_unlock(&s->lock);
+ }
+ 
++static qb_device_info usb_ip_update_device_metadata(USBIPDevice *s)
++{
++    USBDevice *dev = USB_DEVICE(s);
++    qb_device_info info;
++    const qb_descriptor_cache *descriptors;
++    const char *product;
++
++    qb_session_lock_metadata(s->session);
++    info = *qb_session_device(s->session);
++    descriptors = qb_session_descriptors(s->session);
++    product = descriptors->product;
++    g_strlcpy(dev->product_desc, product && product[0] ? product : "USB/IP device",
++              sizeof(dev->product_desc));
++    qb_session_unlock_metadata(s->session);
++    dev->speed = usb_ip_speed(info.speed);
++    dev->speedmask = 1 << dev->speed;
++    return info;
++}
++
+ static void usb_ip_connection_bh(void *opaque)
+ {
      USBIPDevice *s = opaque;
      USBDevice *dev = USB_DEVICE(s);
      bool connected;
@@ -227,12 +331,13 @@ index 9f9fd0d..0379ea4 100644
 +    if (dev->attached && (!connected || reenumerate)) {
          usb_device_detach(dev);
 -    } else if (connected && !dev->attached) {
+-        const qb_device_info *info = qb_session_device(s->session);
+-        dev->speed = usb_ip_speed(info->speed);
+-        dev->speedmask = 1 << dev->speed;
 +        info_report("usb-ip %s: detached from the guest", s->busid);
 +    }
 +    if (connected && !dev->attached) {
-         const qb_device_info *info = qb_session_device(s->session);
-         dev->speed = usb_ip_speed(info->speed);
-         dev->speedmask = 1 << dev->speed;
++        const qb_device_info info = usb_ip_update_device_metadata(s);
 +        dev->addr = 0;
 +        dev->configuration = 0;
 +        dev->ninterfaces = 0;
@@ -243,19 +348,41 @@ index 9f9fd0d..0379ea4 100644
              error_report_err(local_err);
 +        } else {
 +            info_report("usb-ip %s: guest attached %04x:%04x",
-+                        s->busid, info->vendor_id, info->product_id);
++                        s->busid, info.vendor_id, info.product_id);
          }
      }
  }
-@@ -460,6 +496,7 @@ static void usb_ip_connection(qb_session *session, int connected,
-     if (!s->session) {
-         s->session = session;
-     }
+@@ -456,10 +522,9 @@ static void usb_ip_connection(qb_session *session, int connected,
+ {
+     USBIPDevice *s = opaque;
+ 
++    (void)session;
+     qemu_mutex_lock(&s->lock);
+-    if (!s->session) {
+-        s->session = session;
+-    }
 +    s->reenumerate |= s->remote_connected && !connected;
      s->remote_connected = connected;
      s->connection_reason = reason;
      if (!s->closing) {
-@@ -488,19 +525,28 @@ static USBIPRequest *usb_ip_request_new(USBIPDevice *s, USBPacket *packet,
+@@ -468,6 +533,16 @@ static void usb_ip_connection(qb_session *session, int connected,
+     qemu_mutex_unlock(&s->lock);
+ }
+ 
++static bool usb_ip_ready(USBIPDevice *s)
++{
++    bool ready;
++
++    qemu_mutex_lock(&s->lock);
++    ready = s->remote_connected && !s->reenumerate && !s->closing;
++    qemu_mutex_unlock(&s->lock);
++    return ready && qb_session_connected(s->session);
++}
++
+ static USBIPRequest *usb_ip_request_new(USBIPDevice *s, USBPacket *packet,
+                                         size_t length, bool control)
+ {
+@@ -488,19 +563,28 @@ static USBIPRequest *usb_ip_request_new(USBIPDevice *s, USBPacket *packet,
      return r;
  }
  
@@ -288,7 +415,16 @@ index 9f9fd0d..0379ea4 100644
      qemu_bh_delete(r->bh);
      g_free(r->buffer);
      g_free(r);
-@@ -626,56 +672,15 @@ static void usb_ip_handle_control(USBDevice *dev, USBPacket *packet,
+@@ -617,7 +701,7 @@ static void usb_ip_handle_control(USBDevice *dev, USBPacket *packet,
+     USBIPDevice *s = USB_IP_DEVICE(dev);
+     USBIPRequest *r;
+ 
+-    if (!s->session || !qb_session_connected(s->session)) {
++    if (!usb_ip_ready(s)) {
+         packet->status = USB_RET_NODEV;
+         return;
+     }
+@@ -626,56 +710,15 @@ static void usb_ip_handle_control(USBDevice *dev, USBPacket *packet,
          packet->status = USB_RET_SUCCESS;
          return;
      }
@@ -347,7 +483,7 @@ index 9f9fd0d..0379ea4 100644
      r->transfer.setup[1] = request;
      r->transfer.setup[2] = value;
      r->transfer.setup[3] = value >> 8;
-@@ -687,7 +692,7 @@ static void usb_ip_handle_control(USBDevice *dev, USBPacket *packet,
+@@ -687,7 +730,7 @@ static void usb_ip_handle_control(USBDevice *dev, USBPacket *packet,
          memcpy(r->buffer, data, length);
          usb_ip_quirk_uvc_control_out(r);
      }
@@ -356,15 +492,18 @@ index 9f9fd0d..0379ea4 100644
  }
  
  static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
-@@ -697,6 +702,7 @@ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
+@@ -697,8 +740,9 @@ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
      const size_t length = usb_packet_size(packet);
      const int type = usb_ep_get_type(dev, packet->pid, packet->ep->nr);
      const unsigned dir = packet->pid == USB_TOKEN_IN ? 1 : 0;
 +    size_t submit_size = length;
  
-     if (!s->session || !qb_session_connected(s->session)) {
+-    if (!s->session || !qb_session_connected(s->session)) {
++    if (!usb_ip_ready(s)) {
          packet->status = USB_RET_NODEV;
-@@ -717,14 +723,20 @@ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
+         return;
+     }
+@@ -717,14 +761,23 @@ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
      if (type == USB_ENDPOINT_XFER_ISOC) {
          /*
           * QEMU host controllers require isochronous packets to complete
@@ -379,8 +518,11 @@ index 9f9fd0d..0379ea4 100644
      }
 -    r = usb_ip_request_new(s, packet, length, false);
 +    if (type == USB_ENDPOINT_XFER_BULK && dir) {
-+        submit_size = usb_ip_bulk_read_size(qb_session_device(s->session),
-+                                            packet, length);
++        submit_size = usb_ip_bulk_read_size(s, packet, length);
++    }
++    if (submit_size > QB_MAX_TRANSFER_SIZE) {
++        packet->status = USB_RET_IOERROR;
++        return;
 +    }
 +    r = usb_ip_request_new(s, packet, submit_size, false);
 +    if (submit_size < length) {
@@ -390,7 +532,7 @@ index 9f9fd0d..0379ea4 100644
      r->transfer.type = type;
      r->transfer.direction = dir ? QB_DIR_IN : QB_DIR_OUT;
      r->transfer.endpoint = packet->ep->nr;
-@@ -742,7 +754,7 @@ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
+@@ -742,24 +795,28 @@ static void usb_ip_handle_data(USBDevice *dev, USBPacket *packet)
      if (!dir && length) {
          usb_packet_copy(packet, r->buffer, length);
      }
@@ -399,12 +541,35 @@ index 9f9fd0d..0379ea4 100644
  }
  
  static void usb_ip_cancel_packet(USBDevice *dev, USBPacket *packet)
-@@ -782,6 +794,22 @@ static void usb_ip_handle_reset(USBDevice *dev)
+ {
+     USBIPDevice *s = USB_IP_DEVICE(dev);
+     USBIPRequest *r = NULL;
++    uint32_t transfer_id = 0;
+ 
+     qemu_mutex_lock(&s->lock);
+     QTAILQ_FOREACH(r, &s->requests, next) {
+         if (r->packet == packet) {
+             r->packet = NULL;
++            if (!r->completed) {
++                transfer_id = r->id;
++            }
+             break;
+         }
+     }
+     qemu_mutex_unlock(&s->lock);
+-    if (r && !r->completed) {
+-        qb_session_cancel(s->session, r->id);
++    if (transfer_id) {
++        qb_session_cancel(s->session, transfer_id);
+     }
+ }
+ 
+@@ -782,14 +839,30 @@ static void usb_ip_handle_reset(USBDevice *dev)
      dev->ninterfaces = 0;
      memset(dev->altsetting, 0, sizeof(dev->altsetting));
      usb_ip_update_endpoints(s);
 +
-+    if (s->guest_reset && s->session && qb_session_connected(s->session)) {
++    if (s->guest_reset && usb_ip_ready(s)) {
 +        /*
 +         * Linux USB/IP stubs translate a downstream hub's SET_FEATURE
 +         * (PORT_RESET) request into a reset of the imported device.
@@ -422,7 +587,48 @@ index 9f9fd0d..0379ea4 100644
  }
  
  static void usb_ip_realize(USBDevice *dev, Error **errp)
-@@ -878,6 +906,7 @@ static const Property usb_ip_properties[] = {
+ {
+     USBIPDevice *s = USB_IP_DEVICE(dev);
+     qb_session_config config = { 0 };
+-    const qb_device_info *info;
+-    const qb_descriptor_cache *descriptors;
++    qb_session *session;
++    bool connected;
+     qb_result result;
+ 
+     if (!s->busid || !s->busid[0]) {
+@@ -812,22 +885,20 @@ static void usb_ip_realize(USBDevice *dev, Error **errp)
+     config.policy.product_id = s->product_id;
+     config.policy.serial = dev->serial;
+     result = qb_session_open(&config, usb_ip_completion, usb_ip_connection,
+-                             s, &s->session);
++                             s, &session);
+     if (result != QB_OK) {
+         error_setg(errp, "usb-ip %s: %s", s->busid,
+                    qb_result_string(result));
+         return;
+     }
+     dev->flags |= 1 << USB_DEV_FLAG_IS_HOST;
+-    s->remote_connected = qb_session_connected(s->session);
+-    if (s->remote_connected) {
+-        info = qb_session_device(s->session);
+-        descriptors = qb_session_descriptors(s->session);
+-        dev->speed = usb_ip_speed(info->speed);
+-        dev->speedmask = 1 << dev->speed;
+-        g_strlcpy(dev->product_desc,
+-                  descriptors->product[0] ? descriptors->product : "USB/IP device",
+-                  sizeof(dev->product_desc));
++    qemu_mutex_lock(&s->lock);
++    s->session = session;
++    connected = qb_session_connected(session);
++    s->remote_connected = connected;
++    qemu_mutex_unlock(&s->lock);
++    if (connected) {
++        usb_ip_update_device_metadata(s);
+     } else {
+         dev->auto_attach = 0;
+     }
+@@ -878,6 +949,7 @@ static const Property usb_ip_properties[] = {
      DEFINE_PROP_BOOL("allow-remote", USBIPDevice, allow_remote, false),
      DEFINE_PROP_BOOL("reconnect", USBIPDevice, reconnect, true),
      DEFINE_PROP_BOOL("wait", USBIPDevice, wait, true),
@@ -431,35 +637,92 @@ index 9f9fd0d..0379ea4 100644
      DEFINE_PROP_UINT32("connect-timeout", USBIPDevice, connect_timeout_ms, 5000),
      DEFINE_PROP_UINT32("vendorid", USBIPDevice, vendor_id, 0),
 diff --git a/src/client.cpp b/src/client.cpp
-index 496ccf9..6f40eea 100644
+index 496ccf9..b868446 100644
 --- a/src/client.cpp
 +++ b/src/client.cpp
-@@ -309,14 +309,22 @@ qb_result get_descriptor(qb_session *session, std::uint8_t type,
- qb_result cache_descriptors(qb_session *session) {
-     auto &cache = session->descriptors;
-     auto result = get_descriptor(session, 1, 0, 0, 18, &cache.device);
+@@ -64,6 +64,7 @@ struct qb_session {
+     std::atomic<std::uint32_t> next_sequence{1};
+     std::mutex write_mutex;
+     std::mutex pending_mutex;
++    std::mutex metadata_mutex;
+     std::unordered_map<std::uint32_t, Pending> pending;
+     std::unordered_map<std::uint32_t, std::uint32_t> unlinks;
+     std::thread receiver;
+@@ -215,7 +216,8 @@ qb_result receive_submit(qb::Socket &socket,
+     return QB_OK;
+ }
+ 
+-qb_result control_sync(qb_session *session, const std::uint8_t setup[8],
++qb_result control_sync(qb_session *session, std::uint32_t peer_id,
++                       const std::uint8_t setup[8],
+                        std::vector<std::uint8_t> *data) {
+     qb_transfer transfer{};
+     transfer.type = QB_TRANSFER_CONTROL;
+@@ -224,8 +226,7 @@ qb_result control_sync(qb_session *session, const std::uint8_t setup[8],
+     transfer.data = data->empty() ? nullptr : data->data();
+     transfer.length = static_cast<std::uint32_t>(data->size());
+     const auto sequence = session->next_sequence.fetch_add(1);
+-    const auto header = qb::wire::make_submit(sequence, device_id(session->device),
+-                                               transfer);
++    const auto header = qb::wire::make_submit(sequence, peer_id, transfer);
+     auto result = session->socket.send_all(header.data(), header.size());
+     if (result != QB_OK) {
+         return result;
+@@ -291,8 +292,8 @@ std::string decode_usb_string(const std::vector<std::uint8_t> &descriptor) {
+     return result;
+ }
+ 
+-qb_result get_descriptor(qb_session *session, std::uint8_t type,
+-                         std::uint8_t index, std::uint16_t language,
++qb_result get_descriptor(qb_session *session, std::uint32_t peer_id,
++                         std::uint8_t type, std::uint8_t index, std::uint16_t language,
+                          std::size_t length, std::vector<std::uint8_t> *out) {
+     if (length > 65535) {
+         return QB_E_LIMIT;
+@@ -303,20 +304,28 @@ qb_result get_descriptor(qb_session *session, std::uint8_t type,
+                              static_cast<std::uint8_t>(language >> 8),
+                              static_cast<std::uint8_t>(length),
+                              static_cast<std::uint8_t>(length >> 8)};
+-    return control_sync(session, setup, out);
++    return control_sync(session, peer_id, setup, out);
+ }
+ 
+-qb_result cache_descriptors(qb_session *session) {
+-    auto &cache = session->descriptors;
+-    auto result = get_descriptor(session, 1, 0, 0, 18, &cache.device);
 -    if (result != QB_OK || cache.device.size() < 18) {
++qb_result cache_descriptors(qb_session *session, const qb_device_info &device,
++                            DescriptorStorage &cache) {
++    const auto peer_id = device_id(device);
++    auto result = get_descriptor(session, peer_id, 1, 0, 0, 18, &cache.device);
 +    if (result != QB_OK || cache.device.size() != 18 ||
 +        cache.device[0] != 18 || cache.device[1] != 1 || cache.device[17] == 0) {
          return result == QB_OK ? QB_E_PROTOCOL : result;
      }
+-    cache.configurations.clear();
 +    const auto vendor = cache.device[8] | (std::uint16_t{cache.device[9]} << 8);
 +    const auto product = cache.device[10] | (std::uint16_t{cache.device[11]} << 8);
-+    if (vendor != session->device.vendor_id || product != session->device.product_id) {
++    if (vendor != device.vendor_id || product != device.product_id) {
 +        return QB_E_PROTOCOL;
 +    }
-     cache.configurations.clear();
      for (std::uint8_t index = 0; index < cache.device[17]; ++index) {
          std::vector<std::uint8_t> config_header;
-         result = get_descriptor(session, 2, index, 0, 9, &config_header);
+-        result = get_descriptor(session, 2, index, 0, 9, &config_header);
 -        if (result != QB_OK || config_header.size() < 9) {
++        result = get_descriptor(session, peer_id, 2, index, 0, 9, &config_header);
 +        if (result != QB_OK || config_header.size() != 9 ||
 +            config_header[0] != 9 || config_header[1] != 2 ||
 +            config_header[5] == 0) {
              return result == QB_OK ? QB_E_PROTOCOL : result;
          }
          const std::size_t config_length = config_header[2] |
-@@ -330,6 +338,10 @@ qb_result cache_descriptors(qb_session *session) {
+@@ -325,11 +334,15 @@ qb_result cache_descriptors(qb_session *session) {
+             return QB_E_PROTOCOL;
+         }
+         std::vector<std::uint8_t> configuration;
+-        result = get_descriptor(session, 2, index, 0, config_length,
++        result = get_descriptor(session, peer_id, 2, index, 0, config_length,
+                                 &configuration);
          if (result != QB_OK) {
              return result;
          }
@@ -470,7 +733,112 @@ index 496ccf9..6f40eea 100644
          cache.configurations.push_back(std::move(configuration));
      }
      cache.configuration = cache.configurations.empty()
-@@ -477,13 +489,27 @@ void receiver_main(qb_session *session) {
+@@ -338,7 +351,7 @@ qb_result cache_descriptors(qb_session *session) {
+ 
+     std::uint16_t language = 0x0409;
+     std::vector<std::uint8_t> languages;
+-    if (get_descriptor(session, 3, 0, 0, 255, &languages) == QB_OK &&
++    if (get_descriptor(session, peer_id, 3, 0, 0, 255, &languages) == QB_OK &&
+         languages.size() >= 4) {
+         language = static_cast<std::uint16_t>(languages[2] |
+                                               (std::uint16_t{languages[3]} << 8));
+@@ -348,7 +361,7 @@ qb_result cache_descriptors(qb_session *session) {
+             return {};
+         }
+         std::vector<std::uint8_t> raw;
+-        if (get_descriptor(session, 3, index, language, 255, &raw) != QB_OK) {
++        if (get_descriptor(session, peer_id, 3, index, language, 255, &raw) != QB_OK) {
+             return {};
+         }
+         return decode_usb_string(raw);
+@@ -356,20 +369,20 @@ qb_result cache_descriptors(qb_session *session) {
+     cache.manufacturer = get_string(cache.device[14]);
+     cache.product = get_string(cache.device[15]);
+     cache.serial = get_string(cache.device[16]);
+-    cache.update_view();
+     return QB_OK;
+ }
+ 
+-qb_result apply_policy(const qb_session *session) {
++qb_result apply_policy(const qb_session *session, const qb_device_info &device,
++                       const DescriptorStorage &descriptors) {
+     const auto &policy = session->config.policy;
+-    if (policy.vendor_id && policy.vendor_id != session->device.vendor_id) {
++    if (policy.vendor_id && policy.vendor_id != device.vendor_id) {
+         return QB_E_DENIED;
+     }
+-    if (policy.product_id && policy.product_id != session->device.product_id) {
++    if (policy.product_id && policy.product_id != device.product_id) {
+         return QB_E_DENIED;
+     }
+     if (!session->serial_policy.empty() &&
+-        session->serial_policy != session->descriptors.serial) {
++        session->serial_policy != descriptors.serial) {
+         return QB_E_DENIED;
+     }
+     return QB_OK;
+@@ -382,19 +395,25 @@ qb_result connect_import_cache(qb_session *session) {
+     if (result != QB_OK) {
+         return result;
+     }
+-    result = send_import(session->socket, session->busid, &session->device);
+-    if (result != QB_OK) {
+-        session->socket.close();
+-        return result;
++    qb_device_info device{};
++    DescriptorStorage descriptors;
++    result = send_import(session->socket, session->busid, &device);
++    if (result == QB_OK) {
++        result = cache_descriptors(session, device, descriptors);
+     }
+-    result = cache_descriptors(session);
+     if (result == QB_OK) {
+-        result = apply_policy(session);
++        result = apply_policy(session, device, descriptors);
+     }
+     if (result != QB_OK) {
+         session->socket.close();
++        return result;
+     }
+-    return result;
++    // Publish one coherent set of descriptors after the new device is validated.
++    std::lock_guard<std::mutex> lock(session->metadata_mutex);
++    session->device = device;
++    session->descriptors = std::move(descriptors);
++    session->descriptors.update_view();
++    return QB_OK;
+ }
+ 
+ void complete_all(qb_session *session, qb_result reason) {
+@@ -421,7 +440,11 @@ void receiver_main(qb_session *session) {
+         std::array<std::uint8_t, 48> header{};
+         auto result = session->socket.recv_all(header.data(), header.size());
+         if (result != QB_OK) {
+-            session->connected.store(false);
++            session->socket.shutdown();
++            {
++                std::lock_guard<std::mutex> write_lock(session->write_mutex);
++                session->connected.store(false);
++            }
+             complete_all(session, QB_E_DISCONNECTED);
+             if (session->connection) {
+                 session->connection(session, 0, result, session->opaque);
+@@ -437,12 +460,12 @@ void receiver_main(qb_session *session) {
+             {
+                 std::lock_guard<std::mutex> write_lock(session->write_mutex);
+                 result = connect_import_cache(session);
++                session->connected.store(result == QB_OK && !session->stopping.load());
+             }
+             if (result != QB_OK) {
+                 continue;
+             }
+-            session->connected.store(true);
+-            if (session->connection) {
++            if (session->connection && session->connected.load()) {
+                 session->connection(session, 1, QB_OK, session->opaque);
+             }
+             continue;
+@@ -477,13 +500,27 @@ void receiver_main(qb_session *session) {
                  session->completion(session, &completion, transfer, session->opaque);
              }
          } else if (command == qb::wire::ret_unlink) {
@@ -498,6 +866,104 @@ index 496ccf9..6f40eea 100644
          } else {
              session->socket.shutdown();
          }
+@@ -677,15 +714,13 @@ qb_result qb_session_submit(qb_session *session, qb_transfer *transfer,
+     if (!session->connected.load()) {
+         return QB_E_DISCONNECTED;
+     }
+-    const auto sequence = session->next_sequence.fetch_add(1);
+-    const auto header = qb::wire::make_submit(sequence, device_id(session->device),
+-                                               *transfer);
+     std::vector<std::uint8_t> payload;
+     if (transfer->direction == QB_DIR_OUT && transfer->length) {
+         if (transfer->type == QB_TRANSFER_ISOCHRONOUS) {
+             for (std::uint32_t i = 0; i < transfer->iso_packet_count; ++i) {
+                 const auto &packet = transfer->iso_packets[i];
+-                if (packet.offset + packet.length > transfer->length) {
++                if (packet.offset > transfer->length ||
++                    packet.length > transfer->length - packet.offset) {
+                     return QB_E_INVALID;
+                 }
+                 payload.insert(payload.end(), transfer->data + packet.offset,
+@@ -699,25 +734,26 @@ qb_result qb_session_submit(qb_session *session, qb_transfer *transfer,
+         qb::wire::append_iso_descriptors(payload, transfer->iso_packets,
+                                          transfer->iso_packet_count);
+     }
++    std::lock_guard<std::mutex> write_lock(session->write_mutex);
++    if (!session->connected.load()) {
++        return QB_E_DISCONNECTED;
++    }
++    const auto sequence = session->next_sequence.fetch_add(1);
++    const auto header = qb::wire::make_submit(sequence, device_id(session->device),
++                                               *transfer);
++    *out_id = sequence;
+     {
+         std::lock_guard<std::mutex> lock(session->pending_mutex);
+         session->pending.emplace(sequence, Pending{transfer});
+     }
+-    qb_result result;
+-    {
+-        std::lock_guard<std::mutex> lock(session->write_mutex);
+-        result = session->socket.send_all(header.data(), header.size());
+-        if (result == QB_OK && !payload.empty()) {
+-            result = session->socket.send_all(payload.data(), payload.size());
+-        }
++    auto result = session->socket.send_all(header.data(), header.size());
++    if (result == QB_OK && !payload.empty()) {
++        result = session->socket.send_all(payload.data(), payload.size());
+     }
+     if (result != QB_OK) {
+-        std::lock_guard<std::mutex> lock(session->pending_mutex);
+-        session->pending.erase(sequence);
++        // The receiver completes the pending request even if the send failed.
+         session->socket.shutdown();
+-        return result;
+     }
+-    *out_id = sequence;
+     return QB_OK;
+ }
+ 
+@@ -728,20 +764,20 @@ qb_result qb_session_cancel(qb_session *session, std::uint32_t transfer_id) {
+     if (!session->connected.load()) {
+         return QB_E_DISCONNECTED;
+     }
+-    {
+-        std::lock_guard<std::mutex> lock(session->pending_mutex);
+-        if (session->pending.find(transfer_id) == session->pending.end()) {
+-            return QB_E_NOT_FOUND;
+-        }
++    std::lock_guard<std::mutex> write_lock(session->write_mutex);
++    if (!session->connected.load()) {
++        return QB_E_DISCONNECTED;
+     }
+     const auto sequence = session->next_sequence.fetch_add(1);
+     const auto header = qb::wire::make_unlink(sequence, device_id(session->device),
+                                                transfer_id);
+     {
+         std::lock_guard<std::mutex> lock(session->pending_mutex);
++        if (session->pending.find(transfer_id) == session->pending.end()) {
++            return QB_E_NOT_FOUND;
++        }
+         session->unlinks.emplace(sequence, transfer_id);
+     }
+-    std::lock_guard<std::mutex> lock(session->write_mutex);
+     const auto result = session->socket.send_all(header.data(), header.size());
+     if (result != QB_OK) {
+         session->socket.shutdown();
+@@ -753,6 +789,14 @@ int qb_session_connected(const qb_session *session) {
+     return session && session->connected.load() ? 1 : 0;
+ }
+ 
++void qb_session_lock_metadata(qb_session *session) {
++    session->metadata_mutex.lock();
++}
++
++void qb_session_unlock_metadata(qb_session *session) {
++    session->metadata_mutex.unlock();
++}
++
+ const qb_device_info *qb_session_device(const qb_session *session) {
+     return session ? &session->device : nullptr;
+ }
 diff --git a/src/protocol.hpp b/src/protocol.hpp
 index 0c22eef..f65df62 100644
 --- a/src/protocol.hpp

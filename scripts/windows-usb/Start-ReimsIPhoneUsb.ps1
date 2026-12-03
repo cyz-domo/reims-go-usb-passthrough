@@ -29,6 +29,9 @@ if (!$exchange.PSIsContainer -or ($exchange.Attributes -band [IO.FileAttributes]
 $stateFile = Join-Path $exchange.FullName 'Reims-iPhone-USB-session.txt'
 $requestFile = Join-Path $exchange.FullName 'Reims-iPhone-USB-request.txt'
 $nonce = [guid]::NewGuid().ToString('N')
+$phoneInstancePattern = '^USB\\VID_05AC&PID_([0-9A-F]{4})\\'
+# Apple iBoot Recovery and DFU product IDs, as enumerated by libirecovery.
+$bootModeIds = @('05ac:1227', '05ac:1280', '05ac:1281', '05ac:1282', '05ac:1283')
 $exporter = (Get-Item -LiteralPath $Exporter).FullName
 if ([IO.Path]::GetExtension($exporter) -ne '.exe') { throw 'Provide the compiled USB/IP exporter executable.' }
 if ($DotNetRoot) { $env:DOTNET_ROOT_X64 = (Resolve-Path -LiteralPath $DotNetRoot).Path }
@@ -38,7 +41,15 @@ function Publish-UsbState([string]$Phase) {
     $pendingFile = Join-Path $exchange.FullName ("Reims-iPhone-USB-{0}.tmp" -f [guid]::NewGuid().ToString('N'))
     try {
         [IO.File]::WriteAllText($pendingFile, "v1 $nonce $Phase $now" + [char]10)
-        [IO.File]::Move($pendingFile, $stateFile, $true)
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.File]::Move($pendingFile, $stateFile, $true)
+                break
+            } catch [IO.IOException] {
+                if ($attempt -ge 4) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
     } finally {
         if (Test-Path -LiteralPath $pendingFile) { Remove-Item -LiteralPath $pendingFile -Force }
     }
@@ -47,9 +58,17 @@ function Read-UsbRequest {
     $item = Get-Item -LiteralPath $requestFile -Force -ErrorAction SilentlyContinue
     if (!$item -or $item.PSIsContainer -or $item.Length -gt 96 -or
         ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    $stream = $null
     try {
-        $request = [IO.File]::ReadAllText($item.FullName).Trim()
+        $stream = [IO.File]::Open($item.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+        if ($stream.Length -gt 96) { return }
+        $reader = [IO.BinaryReader]::new($stream, [Text.Encoding]::ASCII, $true)
+        try { $bytes = $reader.ReadBytes(97) }
+        finally { $reader.Dispose() }
+        if ($bytes.Length -gt 96) { return }
+        $request = [Text.Encoding]::ASCII.GetString($bytes).Trim()
     } catch [IO.IOException] { return }
+    finally { if ($stream) { $stream.Dispose() } }
     if ($request -cmatch '^v1 ([0-9a-f]{32}) ([0-9a-f]{32}) (connect|release)$' -and $Matches[1] -ceq $nonce) {
         [pscustomobject]@{ID=$Matches[2]; Action=$Matches[3]}
     }
@@ -104,8 +123,8 @@ public static class ReimsPhoneFilter {
 }
 '@
 
-function Get-PhoneProperty([string]$Key) {
-    $property = Get-PnpDeviceProperty -InstanceId $phoneId -KeyName "DEVPKEY_Device_$Key" -ErrorAction Stop
+function Get-PhoneProperty([string]$InstanceId, [string]$Key) {
+    $property = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName "DEVPKEY_Device_$Key" -ErrorAction Stop
     if ($property.Type -ne 'Empty') { $property.Data }
 }
 
@@ -115,10 +134,10 @@ function Get-LibUsbPackage {
     })
 }
 
-function Invoke-PhonePnP([ValidateSet('restart','disable','enable')][string]$Action) {
-    $eventOutput = (& pnputil.exe "/$Action-device" $phoneId | Out-String)
+function Invoke-PhonePnP([ValidateSet('restart','disable','enable')][string]$Action, [string]$InstanceId) {
+    $eventOutput = (& pnputil.exe "/$Action-device" $InstanceId | Out-String)
     $eventCode = $LASTEXITCODE
-    Write-Verbose ($eventOutput -replace [regex]::Escape($phoneId),'[selected iPhone]')
+    Write-Verbose ($eventOutput -replace [regex]::Escape($InstanceId),'[selected iPhone]')
     if ($eventCode) { throw "The selected device $Action failed (pnputil $eventCode)." }
 }
 
@@ -130,6 +149,59 @@ function Wait-PhoneFilter {
         Start-Sleep -Milliseconds 250
     } while ([datetime]::UtcNow -lt $deadline)
     return 0
+}
+
+function Get-PhoneAtPort([string]$LocationPath, [string[]]$DeviceIds) {
+    $matchesAtPort = @(foreach ($device in (Get-PnpDevice -PresentOnly)) {
+        $identity = [regex]::Match([string]$device.InstanceId, $phoneInstancePattern, 'IgnoreCase')
+        if (!$identity.Success -or "05ac:$($identity.Groups[1].Value)" -notin $DeviceIds) {
+            continue
+        }
+        try {
+            if ($LocationPath -in @(Get-PhoneProperty $device.InstanceId LocationPaths)) { $device }
+        } catch {
+            # A PnP instance can disappear between enumeration and reading its location.
+            continue
+        }
+    })
+    if ($matchesAtPort.Count -eq 1) { $matchesAtPort[0] }
+}
+
+function Enable-PhoneFilter([string]$InstanceId, [string]$LocationPath, [hashtable]$Filters, [switch]$Initial) {
+    if ($LocationPath -notin @(Get-PhoneProperty $InstanceId LocationPaths)) { return $false }
+    $upper = [string[]]@(Get-PhoneProperty $InstanceId UpperFilters)
+    $state = $Filters[$InstanceId]
+    if (!$state) {
+        if ('libusb0' -in $upper) { throw 'An existing filter already owns the selected USB device.' }
+        $state = [pscustomobject]@{
+            Upper = $upper
+            Lower = [string[]]@(Get-PhoneProperty $InstanceId LowerFilters)
+            Changed = $false
+            Disabled = $false
+            Ready = $false
+        }
+        $Filters[$InstanceId] = $state
+    }
+    if ($state.Ready -and 'libusb0' -in $upper) { return $false }
+    if ('libusb0' -notin $upper) {
+        [ReimsPhoneFilter]::SetUpper($InstanceId, [string[]](@('libusb0') + $upper), $false)
+        $state.Changed = $true
+    }
+    Invoke-PhonePnP restart $InstanceId
+    if ($Initial -and (Wait-PhoneFilter) -eq 0) {
+        $state.Disabled = $true
+        Invoke-PhonePnP disable $InstanceId
+        Invoke-PhonePnP enable $InstanceId
+        $state.Disabled = $false
+        if ((Wait-PhoneFilter) -eq 0) { throw 'The selected iPhone filter did not expose a USB interface.' }
+    }
+    $phone = Get-PnpDevice -InstanceId $InstanceId -PresentOnly
+    if ($phone.Status -ne 'OK' -or 'libusb0' -notin @(Get-PhoneProperty $InstanceId UpperFilters) -or
+        (@(Get-PhoneProperty $InstanceId LowerFilters) -join '|') -ne ($state.Lower -join '|')) {
+        throw 'The filter or original USB stack did not start correctly.'
+    }
+    $state.Ready = $true
+    return $true
 }
 
 $pidFile = Join-Path $vmDir 'qemu.pid'
@@ -174,9 +246,8 @@ function Invoke-IPhoneCapture {
     }
     $phoneId = $phone[0].InstanceId
     $deviceId = '05ac:' + ($phoneId.Split('\')[1].Split('_')[-1]).ToLowerInvariant()
-    $upper = [string[]]@(Get-PhoneProperty UpperFilters)
-    $lower = [string[]]@(Get-PhoneProperty LowerFilters)
-    $location = @(Get-PhoneProperty LocationPaths | Where-Object {
+    $allowedDeviceIds = @($deviceId) + $bootModeIds
+    $location = @(Get-PhoneProperty $phoneId LocationPaths | Where-Object {
         $_ -match '^PCIROOT\([A-Fa-f0-9]+\)(?:#PCI\([A-Fa-f0-9]+\))+#USBROOT\([0-9]+\)(?:#USB\([0-9]+\))+$'
     })
     $stock = Join-Path $env:ProgramFiles 'usbipd-win/usbipd.exe'
@@ -207,15 +278,18 @@ function Invoke-IPhoneCapture {
     }
     $appleWasRunning = (Get-Service $regularApple -ErrorAction SilentlyContinue).Status -eq 'Running'
     $scope = [Threading.Mutex]::new($false, 'Global\ReimsGoIPhoneUsb')
-    if (!$scope.WaitOne(0)) {
+    try { $scopeHeld = $scope.WaitOne(0) }
+    catch [Threading.AbandonedMutexException] { $scopeHeld = $true }
+    if (!$scopeHeld) {
         $scope.Dispose()
         Write-Error -ErrorId 'ReimsUsbBusy' 'Another Reims iPhone session is using the filter.'
     }
     $stagingAttempted = $false
     $serviceCreated = $false
-    $filterChanged = $false
-    $phoneDisabled = $false
+    $filters = @{}
+    $portEventSource = $null
     $routeRequested = $false
+    $routeAttempted = $false
     $applePaused = $false
     $process = $null
     $oemInf = $null
@@ -250,28 +324,11 @@ function Invoke-IPhoneCapture {
             $applePaused = $true
             Stop-Service -Name $regularApple
         }
-        [ReimsPhoneFilter]::SetUpper($phoneId, [string[]](@('libusb0') + $upper), $false)
-        $filterChanged = $true
-        Invoke-PhonePnP restart
-        $filterHandles = Wait-PhoneFilter
-        if ($filterHandles -eq 0) {
-            $phoneDisabled = $true
-            Invoke-PhonePnP disable
-            Invoke-PhonePnP enable
-            $phoneDisabled = $false
-            $filterHandles = Wait-PhoneFilter
-        }
+        if (!(Enable-PhoneFilter $phoneId $location[0] $filters -Initial)) { throw 'The selected device moved to another USB port.' }
         $driverState = Get-CimInstance Win32_SystemDriver -Filter "Name = 'libusb0'"
-        $currentUpper = [string[]]@(Get-PhoneProperty UpperFilters)
-        $currentLower = [string[]]@(Get-PhoneProperty LowerFilters)
-        $currentPhone = Get-PnpDevice -InstanceId $phoneId -PresentOnly
-        Write-Host "Selected USB parent state=$($currentPhone.Status), signed filter=$($driverState.State), filter interfaces=$filterHandles, USB/IP bus=$bus."
-        if ($filterHandles -eq 0 -or $currentPhone.Status -ne 'OK' -or
-            'libusb0' -notin $currentUpper -or ($currentLower -join '|') -ne ($lower -join '|')) {
-            throw 'The filter or the original iPhone stack did not start correctly.'
-        }
+        Write-Host "Selected USB signed filter=$($driverState.State), USB/IP bus=$bus."
         $exporterArgs = @('server', "usbipd:Port=$port", 'usbipd:LoopbackOnly=true', 'usbipd:ReimsBackend=libusb-win32',
-            "usbipd:ReimsPort=$bus", "usbipd:ReimsLocationPath=$($location[0])", "usbipd:ReimsDeviceIds=$deviceId",
+            "usbipd:ReimsPort=$bus", "usbipd:ReimsLocationPath=$($location[0])", "usbipd:ReimsDeviceIds=$($allowedDeviceIds -join ',')",
             "usbipd:ReimsOwnerPid=$PID", 'Logging:LogLevel:Default=Warning')
         $process = Start-Process -FilePath $exporter -ArgumentList $exporterArgs -WindowStyle Hidden -PassThru
         $deadline = [datetime]::UtcNow.AddSeconds(12)
@@ -288,7 +345,15 @@ function Invoke-IPhoneCapture {
         $publishedState = $true
         Publish-UsbState $phase
         Write-Host "Prepared $deviceId on the selected Windows USB/IP port $Port."
+        try {
+            $portEventSource = "ReimsUsbPnP-$nonce"
+            $null = Register-CimIndicationEvent -Query 'SELECT * FROM Win32_DeviceChangeEvent WHERE EventType=2 OR EventType=3' -SourceIdentifier $portEventSource
+        } catch {
+            $portEventSource = $null
+            Write-Verbose 'Device notifications are unavailable. The selected port will be polled.'
+        }
         $nextReport = [datetime]::MinValue
+        $nextPortCheck = [datetime]::MinValue
         $lastRequest = ''
         while (!$process.HasExited -and (Test-UsbControllerActive)) {
             $request = Read-UsbRequest
@@ -298,6 +363,7 @@ function Invoke-IPhoneCapture {
                 if (!$routeRequested) {
                     try {
                         Publish-UsbState 'connecting'
+                        $routeAttempted = $true
                         $route = & $qmpScript -Command attach -SocketPath $qmpPath -Port $Port -Bus $bus | ConvertFrom-Json
                         $routeRequested = $true
                     } catch {
@@ -309,6 +375,26 @@ function Invoke-IPhoneCapture {
                     }
                 }
                 $nextReport = [datetime]::MinValue
+            }
+            $portChanged = $false
+            if ($portEventSource) {
+                $events = @(Get-Event -SourceIdentifier $portEventSource -ErrorAction SilentlyContinue)
+                $portChanged = $events.Count -gt 0
+                foreach ($event in $events) { Remove-Event -EventIdentifier $event.EventIdentifier -ErrorAction SilentlyContinue }
+            }
+            if ($portChanged -or [datetime]::UtcNow -ge $nextPortCheck) {
+                $nextPortCheck = [datetime]::UtcNow.AddSeconds(2)
+                $candidate = Get-PhoneAtPort $location[0] $allowedDeviceIds
+                if ($candidate) {
+                    try {
+                        if (Enable-PhoneFilter $candidate.InstanceId $location[0] $filters) {
+                            $candidateId = '05ac:' + ($candidate.InstanceId.Split('\')[1].Split('_')[-1]).ToLowerInvariant()
+                            Write-Host "USB mode $candidateId ready at $([DateTimeOffset]::UtcNow.ToString('o')) on port $bus."
+                        }
+                    } catch {
+                        Write-Verbose 'The selected USB port is still changing device mode.'
+                    }
+                }
             }
             if ([datetime]::UtcNow -ge $nextReport) {
                 if ($routeRequested) {
@@ -331,9 +417,19 @@ function Invoke-IPhoneCapture {
     } catch {
         $failure = $_
     } finally {
-        if ($routeRequested -and !$vm.HasExited) {
-            try { $null = & $qmpScript -Command detach -SocketPath $QmpPath -Port $port -Bus $bus }
-            catch { $cleanupErrors.Add('QMP device removal: ' + $_.Exception.Message) }
+        if ($portEventSource) {
+            Unregister-Event -SourceIdentifier $portEventSource -ErrorAction SilentlyContinue
+            Remove-Event -SourceIdentifier $portEventSource -ErrorAction SilentlyContinue
+        }
+        if ($routeAttempted -and !$vm.HasExited) {
+            for ($attempt = 0; $attempt -lt 2; $attempt++) {
+                try {
+                    $null = & $qmpScript -Command detach -SocketPath $QmpPath -Port $port -Bus $bus
+                    break
+                } catch {
+                    if ($attempt -eq 1 -and !$vm.HasExited) { $cleanupErrors.Add('QMP device removal: ' + $_.Exception.Message) }
+                }
+            }
         }
         if ($process -and !$process.HasExited) {
             try {
@@ -341,22 +437,25 @@ function Invoke-IPhoneCapture {
                 if (!$process.WaitForExit(4500)) { throw 'Timed out.' }
             } catch { $cleanupErrors.Add('Exporter shutdown: ' + $_.Exception.Message) }
         }
-        if ($filterChanged) {
+        foreach ($instanceId in $filters.Keys) {
+            $saved = $filters[$instanceId]
+            if (!$saved.Changed -and !$saved.Disabled) { continue }
             try {
-                $connected = Get-PnpDevice -InstanceId $phoneId -PresentOnly -ErrorAction SilentlyContinue
-                [ReimsPhoneFilter]::SetUpper($phoneId, $upper, !$connected)
-                if ($phoneDisabled) {
-                    Invoke-PhonePnP enable
-                    $phoneDisabled = $false
+                $connected = Get-PnpDevice -InstanceId $instanceId -PresentOnly -ErrorAction SilentlyContinue
+                [ReimsPhoneFilter]::SetUpper($instanceId, $saved.Upper, !$connected)
+                if ($saved.Disabled) {
+                    Invoke-PhonePnP enable $instanceId
+                    $saved.Disabled = $false
                 } elseif ($connected) {
-                    Invoke-PhonePnP restart
+                    Invoke-PhonePnP restart $instanceId
                 }
-                if (([string[]]@(Get-PhoneProperty UpperFilters) -join '|') -ne ($upper -join '|')) {
+                if (([string[]]@(Get-PhoneProperty $instanceId UpperFilters) -join '|') -ne ($saved.Upper -join '|')) {
                     throw 'The original upper filter list could not be verified.'
                 }
-                $filterChanged = $false
+                $saved.Changed = $false
             } catch { $cleanupErrors.Add('Original phone upper filters: ' + $_.Exception.Message) }
         }
+        $filterChanged = @($filters.Values | Where-Object { $_.Changed -or $_.Disabled }).Count -gt 0
         if ($serviceCreated -and !$filterChanged) {
             try {
                 $deadline = [datetime]::UtcNow.AddSeconds(6)
@@ -394,7 +493,7 @@ function Invoke-IPhoneCapture {
                 }
             } catch { $cleanupErrors.Add('Temporary signed package: ' + $_.Exception.Message) }
         }
-        if ($filterChanged -or $phoneDisabled -or $serviceCreated -or $cleanupErrors.Count) {
+        if ($filterChanged -or $serviceCreated -or $cleanupErrors.Count) {
             Write-Host ('Rollback requires attention. ' + ($cleanupErrors -join '; '))
         } elseif ($stagingAttempted) {
             $restored = Get-PnpDevice -InstanceId $phoneId -PresentOnly -ErrorAction SilentlyContinue
