@@ -71,7 +71,9 @@ func (p *usbPlugin) runCommand(ctx context.Context, raw json.RawMessage) (any, e
 	if req.Command == "open-author-homepage" {
 		return nil, openAuthorHomepage()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// local-start waits for the controller's first phase, which can include a
+	// slow first usbip import; keep the ceiling above the controller deadline.
+	ctx, cancel := context.WithTimeout(ctx, 70*time.Second)
 	defer cancel()
 
 	if req.Command == "devices" {
