@@ -151,6 +151,9 @@
     const saved = status?.saved;
     const local = status?.local;
     const localActive = local && !['closed', 'error'].includes(local.phase);
+    // While a session owns the route, connecting is unavailable; hide the stock
+    // connect control so it does not read as a dead button. Release stays.
+    const activeSession = !!route || !!localActive;
     if (scanError) exportStatus.textContent = scanError;
     else if (devices?.length) {
       exportStatus.textContent = tr('ui.exported', '{count} exported device(s).', { count: devices.length });
@@ -187,8 +190,9 @@
     refresh.disabled = busy;
     localScan.disabled = busy || !vm.value;
     localStart.disabled = busy || !vm.value || !localDevice.value || !!route || !!localActive || status?.runtime !== 'ready';
-    attach.disabled = busy || !vm.value || !device.value || !!route || status?.runtime !== 'ready';
-    detach.disabled = busy || (!route && !localActive);
+    attach.hidden = activeSession;
+    attach.disabled = busy || activeSession || !vm.value || !device.value || status?.runtime !== 'ready';
+    detach.disabled = busy || !activeSession;
     save.disabled = busy || !vm.value || !device.value || (status?.runtime === 'unsupported');
     forget.disabled = busy || !vm.value || (!saved && !stateError);
   }
@@ -384,5 +388,37 @@
   for (const button of [attach, detach, save, forget]) {
     button.addEventListener('click', () => act(button.id));
   }
+
+  // The exporter, the QMP route and plugged devices change outside the panel,
+  // so a button could stay greyed out until a manual Refresh. Poll the same
+  // state the Refresh button reads while the panel is visible and idle.
+  let polling = false;
+
+  async function pollState() {
+    if (polling || busy || !ready || !vm.value || document.visibilityState !== 'visible') return;
+    polling = true;
+    try {
+      await readStatus();
+      const localActive = status?.local && !['closed', 'error'].includes(status.local.phase);
+      await scanLocalDevices();
+      if (status?.route || localActive) await scanDevices();
+    } finally {
+      polling = false;
+      // An action started mid-poll owns the next render.
+      if (!busy) render();
+    }
+  }
+
+  function schedulePoll() {
+    pollState().catch((err) => {
+      console.error('USB panel poll failed:', err);
+    });
+  }
+
+  setInterval(schedulePoll, 5000);
+  window.addEventListener('focus', schedulePoll);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') schedulePoll();
+  });
 </script>
 </html>

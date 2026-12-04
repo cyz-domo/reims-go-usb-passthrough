@@ -36,6 +36,8 @@ $mutex = $null
 $mutexHeld = $false
 $cleanupErrors = [Collections.Generic.List[string]]::new()
 $phase = 'starting'
+# Published so the release path can ask the guest assistant to unmount by VID:PID.
+$deviceProduct = ''
 
 function Publish-LocalState {
     $record = [ordered]@{
@@ -46,6 +48,7 @@ function Publish-LocalState {
         message = if ($script:failure) { [string]$script:failure.Exception.Message } else { '' }
         busid = $BusId
         vendor = $Vendor.ToLowerInvariant()
+        product = $deviceProduct
         port = $Port
         pid = $PID
         exporter_pid = if ($process -and !$process.HasExited) { $process.Id } else { 0 }
@@ -127,6 +130,19 @@ function Invoke-Exporter {
     [pscustomobject]@{ ExitCode = $code; Output = $stdout; Error = $stderr }
 }
 
+function Invoke-QmpTool {
+    # Hashtable splatting binds IPhoneQmp.ps1 parameters by name; an array would
+    # pass "-Command" as a positional value and trip its ValidateSet.
+    param([hashtable]$Arguments, [int]$Attempts = 1)
+    for ($attempt = 1; ; $attempt++) {
+        try { return (& $qmpScript @Arguments | ConvertFrom-Json) }
+        catch {
+            if ($attempt -ge $Attempts) { throw }
+            Start-Sleep -Milliseconds 800
+        }
+    }
+}
+
 function Get-StockState {
     try { $result = Invoke-Exporter -Arguments @('state') }
     catch {
@@ -164,11 +180,11 @@ try {
         $script:failureCode = 'vm'
         throw 'The selected VM does not own the reported QEMU process.'
     }
-    if ((& $qmpScript -Command supported -SocketPath $qmpPath) -ne 'true') {
+    if (!(Invoke-QmpTool -Arguments @{ Command = 'supported'; SocketPath = $qmpPath })) {
         $script:failureCode = 'runtime'
         throw 'The running QEMU has no usb-ip device. Select a QBridge runtime.'
     }
-    if (& $qmpScript -Command status -SocketPath $qmpPath | ConvertFrom-Json) {
+    if (Invoke-QmpTool -Arguments @{ Command = 'status'; SocketPath = $qmpPath }) {
         $script:failureCode = 'route'
         throw 'This VM already has a USB/IP route.'
     }
@@ -210,6 +226,7 @@ try {
         $script:failureCode = 'device'
         throw "USB bus $BusId does not match vendor $Vendor."
     }
+    $deviceProduct = $identity.Groups[2].Value.ToLowerInvariant()
 
     if ($idleService) {
         $latest = Get-StockState
@@ -239,8 +256,12 @@ try {
         }
     }
 
-    $exporterArgs = @('server', "usbipd:Port=$Port", 'usbipd:LoopbackOnly=true', 'Logging:LogLevel:Default=Warning')
-    $process = Start-Process -FilePath $exporter -ArgumentList $exporterArgs -WindowStyle Hidden -PassThru
+    # Keep the exporter's own log so a failed import reports why (claim timing,
+    # ST_* status) instead of only QEMU's generic "network error".
+    $exporterLog = Join-Path $privateData "local-exporter-$($VMName.ToLowerInvariant()).log"
+    $exporterArgs = @('server', "usbipd:Port=$Port", 'usbipd:LoopbackOnly=true', 'Logging:LogLevel:Default=Debug')
+    $process = Start-Process -FilePath $exporter -ArgumentList $exporterArgs -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $exporterLog -RedirectStandardError "$exporterLog.err"
     $deadline = [datetime]::UtcNow.AddSeconds(12)
     do {
         if ($process.HasExited) {
@@ -258,12 +279,46 @@ try {
     Write-Host "Prepared bus $BusId for USB/IP port $Port."
     $phase = 'connecting'
     Publish-LocalState
+    # A freshly bound device re-enumerates under the VBoxUSB driver; importing it
+    # before it settles can stall the usbip handshake. Give it a short grace.
+    Start-Sleep -Milliseconds 3000
     $routeAttempted = $true
+    $attachError = $null
+    $route = $null
     try {
-        $route = & $qmpScript -Command attach -SocketPath $qmpPath -Port $Port -Bus $BusId -Vendor ('0x' + $Vendor.ToLowerInvariant()) | ConvertFrom-Json
+        # The exporter's usbip import runs while QEMU answers the request, so the
+        # reply can take far longer than an idle monitor round trip. Allow a
+        # generous window so a slow first import still returns instead of
+        # timing out mid-claim.
+        # The first capture swaps the device to the VBoxUSB driver and claims it;
+        # QEMU holds the reply until that finishes, so wait for the connect and
+        # give the claim a wide connect-timeout. A generic exporter "network
+        # error" here means the claim outran QEMU's short default timeout.
+        $route = Invoke-QmpTool -Arguments @{
+            Command = 'attach'; SocketPath = $qmpPath; Port = $Port; Bus = $BusId
+            Vendor = ('0x' + $Vendor.ToLowerInvariant()); TimeoutMs = 28000
+            ConnectTimeoutMs = 20000; Wait = $true
+        }
     } catch {
+        $attachError = $_.Exception.Message
+    }
+    if (!$route -or $route.'tcp-port' -ne $Port -or $route.busid -ne $BusId) {
+        # A monitor timeout does not mean QEMU rejected the device; the route
+        # may have appeared after the reply was lost. Poll before failing.
+        $route = $null
+        $deadline = [datetime]::UtcNow.AddSeconds(8)
+        do {
+            Start-Sleep -Milliseconds 800
+            try {
+                $probe = Invoke-QmpTool -Arguments @{ Command = 'status'; SocketPath = $qmpPath; TimeoutMs = 4000 }
+                if ($probe -and $probe.'tcp-port' -eq $Port -and $probe.busid -eq $BusId) { $route = $probe; break }
+            } catch { Write-Verbose 'The monitor did not answer a route check.' }
+        } while ([datetime]::UtcNow -lt $deadline)
+    }
+    if (!$route -or $route.'tcp-port' -ne $Port -or $route.busid -ne $BusId) {
         $script:failureCode = 'attach'
-        throw "QEMU could not attach bus ${BusId}. $($_.Exception.Message)"
+        $detail = if ($attachError) { " $attachError" } else { '' }
+        throw "QEMU could not attach bus ${BusId}.$detail"
     }
 
     $lastPublished = ''
@@ -316,6 +371,17 @@ try {
                 if ($attempt -eq 1) { $cleanupErrors.Add('QMP device removal: ' + $_.Exception.Message) }
                 Start-Sleep -Milliseconds 300
             }
+        }
+    }
+    if ($routeAttempted -and $record -and $vm -and !$vm.HasExited) {
+        # The exporter restores the host driver in its import cleanup once QMP
+        # detaches. Wait for the device to leave the VBoxUSB driver before
+        # stopping the exporter; a killed process would strand it on VBoxUSB.
+        $restoreDeadline = [datetime]::UtcNow.AddSeconds(12)
+        while ([datetime]::UtcNow -lt $restoreDeadline) {
+            $current = Get-PnpDevice -InstanceId $record.InstanceId -PresentOnly -ErrorAction SilentlyContinue
+            if (!$current -or [string]$current.Service -notmatch '(?i)vboxusb') { break }
+            Start-Sleep -Milliseconds 300
         }
     }
     if ($process -and !$process.HasExited) {
