@@ -258,6 +258,17 @@ func (p *usbPlugin) attach(ctx context.Context, vm vmLocation, opts qmp.USBIPOpt
 }
 
 func (p *usbPlugin) detach(ctx context.Context, vm vmLocation) (*qmp.USBIPRouteState, error) {
+	session, err := p.readLocalSession(vm)
+	if err != nil {
+		return nil, err
+	}
+	if session != nil && !isLocalPhaseTerminal(session.Phase) {
+		// Let macOS unmount the disk before QEMU drops the route. A failed
+		// unmount aborts the release so a mounted volume is never yanked.
+		if err := p.ejectGuestDisk(ctx, vm, session); err != nil {
+			return nil, err
+		}
+	}
 	conn, err := qmp.Dial(ctx, "unix", vm.qmpPath)
 	if err != nil {
 		return nil, fmt.Errorf("%s (%w)", p.server.T("err.qmp", nil), err)

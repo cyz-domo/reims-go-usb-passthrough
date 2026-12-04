@@ -25,13 +25,28 @@ import (
 
 const (
 	localSessionVersion = 1
-	localStartTimeout   = 22 * time.Second
+	// The controller binds the driver, starts the exporter and lets the first
+	// usbip import settle before it reports a phase, so allow a slow start.
+	localStartTimeout = 55 * time.Second
+	// Assistant 1.8 ejects the passed-through disk before the route drops. The
+	// request and answer travel as files in the synced share, which lags seconds
+	// each way, so each attempt uses its own file names and a long deadline.
+	guestAssistantMinVersion = "1.8"
+	assistantStateFile       = "Reims-USB-Assistant.txt"
+	ejectNamePrefix          = "Reims-USB-Eject-"
+	guestEjectTimeout        = 30 * time.Second
 )
 
 var (
 	vendorPattern     = regexp.MustCompile(`(?i)VID_([0-9A-F]{4})&PID_([0-9A-F]{4})`)
 	noncePattern      = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	localBusIDPattern = regexp.MustCompile(`^[1-9][0-9]?-[1-9][0-9]?$`)
+	// The local picker only offers devices worth passing through. usbipd state
+	// exposes no USB class, so skip keyboards, mice, cameras and Bluetooth by
+	// their localized friendly names.
+	peripheralPattern = regexp.MustCompile(`(?i)键盘|鼠标|输入设备|用户控制|摄像头|相机|视频设备|蓝牙|keyboard|mouse|pointing device|input device|consumer control|hid|camera|webcam|video device|bluetooth`)
+	// Apple vendor ID; the iPhone reaches the VM through the assistant flow.
+	appleVendor = "05ac"
 )
 
 type localDevice struct {
@@ -51,6 +66,7 @@ type localSession struct {
 	Message        string   `json:"message"`
 	BusID          string   `json:"busid"`
 	Vendor         string   `json:"vendor"`
+	Product        string   `json:"product"`
 	Port           uint16   `json:"port"`
 	PID            int      `json:"pid"`
 	ExporterPID    int      `json:"exporter_pid"`
@@ -140,7 +156,22 @@ func (p *usbPlugin) localDevices(ctx context.Context, vm vmLocation) ([]localDev
 	if err != nil {
 		return nil, err
 	}
-	return devices, nil
+	return filterPeripherals(devices), nil
+}
+
+// filterPeripherals drops keyboards, mice, cameras and Bluetooth radios so the
+// local picker lists only devices intended for passthrough. Apple devices are
+// served by the macOS assistant's scoped capture, not this share flow, so they
+// stay out of the picker and surface only in the exported list once attached.
+func filterPeripherals(devices []localDevice) []localDevice {
+	kept := make([]localDevice, 0, len(devices))
+	for _, device := range devices {
+		if peripheralPattern.MatchString(device.Description) || device.Vendor == appleVendor {
+			continue
+		}
+		kept = append(kept, device)
+	}
+	return kept
 }
 
 func parseUSBIPDState(raw []byte) ([]localDevice, error) {
@@ -340,6 +371,159 @@ func (p *usbPlugin) localSessionError(session *localSession) error {
 		return errors.New(p.server.T(key, values))
 	}
 	return errors.New(p.server.T("err.local", values))
+}
+
+// shareDir is the ReimsShare directory as Windows sees it. The guest assistant
+// reads the eject protocol from the same directory.
+func (p *usbPlugin) shareDir(vm vmLocation) string {
+	return filepath.Join(vm.dataRoot, "shared", vm.name)
+}
+
+// assistantReady reports whether the guest assistant advertised the eject
+// protocol recently. Assistants before 1.8 do not answer this handshake, so
+// their sessions keep the immediate release behavior.
+func assistantReady(share string) bool {
+	raw, err := os.ReadFile(filepath.Join(share, assistantStateFile))
+	if err != nil {
+		return false
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) != 3 || fields[0] != "v1" || !versionAtLeast(fields[1], guestAssistantMinVersion) {
+		return false
+	}
+	ts, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil {
+		return false
+	}
+	// The heartbeat refreshes every 20 s. Allowing ten minutes tolerates clock
+	// drift while still ignoring an assistant that was closed long ago.
+	now := time.Now().Unix()
+	return ts >= now-600 && ts <= now+600
+}
+
+func versionAtLeast(got, want string) bool {
+	parse := func(text string) [3]int {
+		var parts [3]int
+		for i, piece := range strings.SplitN(text, ".", 3) {
+			value, err := strconv.Atoi(piece)
+			if err != nil {
+				return [3]int{-1, -1, -1}
+			}
+			parts[i] = value
+		}
+		return parts
+	}
+	g, w := parse(got), parse(want)
+	for i := range g {
+		if g[i] != w[i] {
+			return g[i] > w[i]
+		}
+	}
+	return true
+}
+
+// ejectGuestDisk asks the guest assistant to unmount the passed-through disk
+// before QEMU drops the route; a mounted volume that disappears with the route
+// looks like a sudden unplug in macOS. A nil result lets the release continue.
+func (p *usbPlugin) ejectGuestDisk(ctx context.Context, vm vmLocation, session *localSession) error {
+	if session.Vendor == "" || session.Product == "" {
+		fmt.Fprintln(os.Stderr, "guest eject: skipped, the local session records no device IDs")
+		return nil
+	}
+	share := p.shareDir(vm)
+	if !assistantReady(share) {
+		fmt.Fprintln(os.Stderr, "guest eject: skipped, no recent USB assistant heartbeat")
+		return nil
+	}
+	nonce := randomHex(16)
+	requestPath := filepath.Join(share, ejectRequestName(nonce))
+	ackPath := filepath.Join(share, ejectAckName(nonce))
+	cleanStaleEjectFiles(share)
+	if err := writeShareFile(share, ejectRequestName(nonce), fmt.Sprintf("v1 %s %s:%s %d\n", nonce, session.Vendor, session.Product, time.Now().Unix())); err != nil {
+		fmt.Fprintln(os.Stderr, "guest eject: skipped, cannot write the request:", err)
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "guest eject: requested %s:%s\n", session.Vendor, session.Product)
+	defer os.Remove(requestPath)
+	defer os.Remove(ackPath)
+	started := time.Now()
+	deadline := started.Add(guestEjectTimeout)
+	for {
+		switch readEjectAck(share, nonce) {
+		case "ok", "missing":
+			fmt.Fprintf(os.Stderr, "guest eject: done after %s\n", time.Since(started).Round(100*time.Millisecond))
+			return nil
+		case "busy":
+			fmt.Fprintf(os.Stderr, "guest eject: busy after %s\n", time.Since(started).Round(100*time.Millisecond))
+			return p.localizedError("err.ejectBusy")
+		}
+		if time.Now().After(deadline) {
+			fmt.Fprintf(os.Stderr, "guest eject: no answer within %s\n", guestEjectTimeout)
+			return p.localizedError("err.ejectTimeout")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func ejectRequestName(nonce string) string {
+	return ejectNamePrefix + "request-" + nonce + ".txt"
+}
+
+func ejectAckName(nonce string) string {
+	return ejectNamePrefix + "ack-" + nonce + ".txt"
+}
+
+// cleanStaleEjectFiles keeps the shared folder tidy. The guest assistant may
+// re-upload copies of older names, so old records can reappear.
+func cleanStaleEjectFiles(share string) {
+	entries, err := os.ReadDir(share)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), ejectNamePrefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(share, entry.Name()))
+	}
+}
+
+func readEjectAck(share, nonce string) string {
+	raw, err := os.ReadFile(filepath.Join(share, ejectAckName(nonce)))
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) != 3 || fields[0] != "v1" || fields[1] != nonce {
+		return ""
+	}
+	switch fields[2] {
+	case "ok", "busy", "missing":
+		return fields[2]
+	}
+	return ""
+}
+
+func writeShareFile(dir, name, content string) error {
+	tmp, err := os.CreateTemp(dir, ".reims-usb-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.WriteString(content)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(dir, name))
 }
 
 func (p *usbPlugin) releaseLocal(ctx context.Context, vm vmLocation) error {

@@ -3,8 +3,12 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseUSBIPDStateKeepsConnectedDevices(t *testing.T) {
@@ -60,6 +64,28 @@ func TestParseUSBIPDStateKeepsConnectedDevices(t *testing.T) {
 	}
 }
 
+func TestFilterPeripheralsDropsInputDevices(t *testing.T) {
+	devices := []localDevice{
+		{BusID: "1-1", Vendor: "0781", Description: "USB 大容量存储设备"},
+		{BusID: "1-2", Vendor: "30de", Description: "USB Mass Storage Device"},
+		{BusID: "1-3", Description: "USB 输入设备"},
+		{BusID: "1-4", Description: "HID-compliant mouse"},
+		{BusID: "1-5", Description: "USB Video Device"},
+		{BusID: "1-6", Description: "USB 摄像头"},
+		{BusID: "1-7", Description: "Intel(R) Wireless Bluetooth(R)"},
+		{BusID: "1-8", Description: "符合 HID 标准的用户控制设备"},
+		// The iPhone follows the assistant flow, so it is never offered here.
+		{BusID: "1-9", Vendor: "05ac", Description: "Apple Mobile Device (iPhone)"},
+	}
+	kept := filterPeripherals(devices)
+	if len(kept) != 2 {
+		t.Fatalf("expected 2 passthrough devices, got %d: %+v", len(kept), kept)
+	}
+	if kept[0].BusID != "1-1" || kept[1].BusID != "1-2" {
+		t.Fatalf("peripheral filter kept the wrong devices: %+v", kept)
+	}
+}
+
 func TestParseUSBIPDStateAcceptsByteOrderMark(t *testing.T) {
 	raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"Devices":[]}`)...)
 	devices, err := parseUSBIPDState(raw)
@@ -112,5 +138,113 @@ func TestLocalValidationPatterns(t *testing.T) {
 	}
 	if got := randomHex(16); !noncePattern.MatchString(got) {
 		t.Fatalf("randomHex produced an invalid identifier %q", got)
+	}
+}
+
+func TestVersionAtLeast(t *testing.T) {
+	for _, tc := range []struct {
+		got, want string
+		ok        bool
+	}{
+		{"1.7", "1.7", true},
+		{"1.7.1", "1.7", true},
+		{"1.10", "1.7", true},
+		{"2.0", "1.7", true},
+		{"1.6", "1.7", false},
+		{"1.7", "1.7.1", false},
+		{"1.7a", "1.7", false},
+		{"", "1.7", false},
+	} {
+		if got := versionAtLeast(tc.got, tc.want); got != tc.ok {
+			t.Fatalf("versionAtLeast(%q, %q) = %v, want %v", tc.got, tc.want, got, tc.ok)
+		}
+	}
+}
+
+func TestAssistantReadyRequiresVersionAndFreshHeartbeat(t *testing.T) {
+	share := t.TempDir()
+	path := filepath.Join(share, assistantStateFile)
+	now := time.Now().Unix()
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{fmt.Sprintf("v1 1.8 %d\n", now), true},
+		{fmt.Sprintf("v1 1.8.1 %d\n", now), true},
+		{fmt.Sprintf("v1 1.7 %d\n", now), false},
+		{fmt.Sprintf("v1 1.6 %d\n", now), false},
+		{fmt.Sprintf("v1 1.8 %d\n", now-3600), false},
+		{fmt.Sprintf("v1 1.8 %d\n", now+3600), false},
+		{fmt.Sprintf("v1 x %d\n", now), false},
+		{"", false},
+	} {
+		if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := assistantReady(share); got != tc.want {
+			t.Fatalf("assistantReady(%q) = %v, want %v", tc.body, got, tc.want)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if assistantReady(share) {
+		t.Fatal("a missing heartbeat must disable the eject protocol")
+	}
+}
+
+func TestReadEjectAckMatchesRequestNonce(t *testing.T) {
+	share := t.TempDir()
+	nonce := "0123456789abcdef0123456789abcdef"
+	path := filepath.Join(share, ejectAckName(nonce))
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{"v1 " + nonce + " ok\n", "ok"},
+		{"v1 " + nonce + " busy\n", "busy"},
+		{"v1 " + nonce + " missing\n", "missing"},
+		{"v1 " + strings.Repeat("f", 32) + " ok\n", ""},
+		{"v2 " + nonce + " ok\n", ""},
+		{"v1 " + nonce + " unknown\n", ""},
+		{"ok", ""},
+	} {
+		if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := readEjectAck(share, nonce); got != tc.want {
+			t.Fatalf("readEjectAck(%q) = %q, want %q", tc.body, got, tc.want)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := readEjectAck(share, nonce); got != "" {
+		t.Fatalf("missing ack returned %q", got)
+	}
+}
+
+func TestWriteShareFileReplacesTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "state.txt")
+	if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeShareFile(dir, "state.txt", "v1 new\n"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "v1 new\n" {
+		t.Fatalf("share file contains %q", raw)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "state.txt" {
+		t.Fatalf("temporary files were left behind: %+v", entries)
 	}
 }

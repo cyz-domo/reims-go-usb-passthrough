@@ -295,12 +295,16 @@
     return run(async () => {
       const found = devices?.find((item) => deviceKey(item) === device.value);
       const args = { vm: vm.value, port: port.value, bus_id: found?.bus_id, vendor: found?.vendor };
+      // The guest ejects the disk before the route drops, so a release waits
+      // for the sync handshake and can look stuck without a hint.
+      if (command === 'detach') feedback.textContent = tr('ui.releasing', 'Waiting for the VM to eject the disk.');
       try {
         await invoke(command, args);
       } finally {
         await readStatus();
       }
       if (command === 'detach') {
+        feedback.textContent = '';
         await scanDevices();
         const selectedVM = vm.value;
         setTimeout(() => {
