@@ -15,11 +15,12 @@ import (
 )
 
 type iphoneHostProfile struct {
-	Controller   string
-	Exporter     string
-	SignedDriver string
-	DotNetRoot   string
-	PowerShell   string
+	Controller      string
+	LocalController string
+	Exporter        string
+	SignedDriver    string
+	DotNetRoot      string
+	PowerShell      string
 }
 
 func (p *usbPlugin) startGuestController(ctx context.Context, vm vmLocation, vmPID int) (int, error) {
@@ -111,9 +112,11 @@ func readIPhoneProfile(dataDir, vmName string) (*iphoneHostProfile, error) {
 	}
 	if !filepath.IsAbs(profile.Controller) || !strings.EqualFold(filepath.Ext(profile.Controller), ".ps1") ||
 		!filepath.IsAbs(profile.Exporter) || !filepath.IsAbs(profile.SignedDriver) ||
+		(profile.LocalController != "" && !filepath.IsAbs(profile.LocalController)) ||
+		(profile.LocalController != "" && !strings.EqualFold(filepath.Ext(profile.LocalController), ".ps1")) ||
 		(profile.PowerShell != "" && !filepath.IsAbs(profile.PowerShell)) ||
 		(profile.DotNetRoot != "" && !filepath.IsAbs(profile.DotNetRoot)) {
-		return nil, errors.New("iPhone USB: use absolute Windows paths in the profile")
+		return nil, errors.New("USB passthrough: use absolute Windows paths in the profile")
 	}
 	return &profile, nil
 }

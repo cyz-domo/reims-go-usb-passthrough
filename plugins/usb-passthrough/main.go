@@ -36,6 +36,7 @@ type connectionStatus struct {
 	Runtime string               `json:"runtime"`
 	Route   *qmp.USBIPRouteState `json:"route,omitempty"`
 	Saved   *qmp.USBIPOptions    `json:"saved,omitempty"`
+	Local   *localSession        `json:"local,omitempty"`
 }
 
 type usbPlugin struct {
@@ -51,6 +52,7 @@ func main() {
 	p := &usbPlugin{server: server}
 	server.Handle("command/invoke", p.runCommand)
 	server.Handle("hook/vm.afterStart", p.afterStart)
+	server.Handle("hook/vm.afterStop", p.afterStop)
 	server.Handle("hook/vm.deleted", p.afterDelete)
 	if err := server.Serve(context.Background()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -69,7 +71,7 @@ func (p *usbPlugin) runCommand(ctx context.Context, raw json.RawMessage) (any, e
 	if req.Command == "open-author-homepage" {
 		return nil, openAuthorHomepage()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	if req.Command == "devices" {
@@ -91,6 +93,10 @@ func (p *usbPlugin) runCommand(ctx context.Context, raw json.RawMessage) (any, e
 		return p.startGuestController(ctx, vm, 0)
 	case "status":
 		return p.status(ctx, vm)
+	case "local-devices":
+		return p.localDevices(ctx, vm)
+	case "local-start":
+		return p.startLocal(ctx, vm, req.Args)
 	case "attach", "save":
 		opts, err := p.validateSelection(ctx, req.Args)
 		if err != nil {
@@ -193,6 +199,15 @@ func (p *usbPlugin) status(ctx context.Context, vm vmLocation) (connectionStatus
 	if err != nil {
 		return result, err
 	}
+	result.Local, err = p.readLocalSession(vm)
+	if err != nil {
+		return result, err
+	}
+	if result.Local != nil && !isLocalPhaseTerminal(result.Local.Phase) {
+		if running, checkErr := p.server.IsVMProcessRunning(ctx, result.Local.PID); checkErr == nil {
+			result.Local.Running = running
+		}
+	}
 	conn, err := qmp.Dial(ctx, "unix", vm.qmpPath)
 	if err != nil {
 		return result, nil
@@ -247,14 +262,18 @@ func (p *usbPlugin) detach(ctx context.Context, vm vmLocation) (*qmp.USBIPRouteS
 	}
 	defer conn.Close()
 	current, err := conn.USBIPRoute()
-	if err != nil || current == nil {
-		return current, err
+	if err != nil {
+		return nil, err
+	}
+	if current == nil {
+		return nil, p.releaseLocal(ctx, vm)
 	}
 	if err := conn.DetachUSBIP(); err != nil {
 		return nil, err
 	}
 	fmt.Fprintln(os.Stderr, "USB/IP route release requested")
-	return conn.USBIPRoute()
+	state, err := conn.USBIPRoute()
+	return state, errors.Join(err, p.releaseLocal(ctx, vm))
 }
 
 func (p *usbPlugin) afterStart(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -287,6 +306,24 @@ func (p *usbPlugin) afterStart(ctx context.Context, raw json.RawMessage) (any, e
 	return result, errors.Join(err, controllerErr)
 }
 
+// afterStop lets a pending local session restore the Windows USB stack even if
+// the controller missed the QEMU shutdown.
+func (p *usbPlugin) afterStop(ctx context.Context, raw json.RawMessage) (any, error) {
+	var event struct {
+		VMName string `json:"vm_name"`
+	}
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return nil, err
+	}
+	vm, err := p.resolveVM(event.VMName)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return nil, p.releaseLocal(ctx, vm)
+}
+
 func (p *usbPlugin) afterDelete(_ context.Context, raw json.RawMessage) (any, error) {
 	var event struct {
 		VMName string `json:"vm_name"`
@@ -301,7 +338,7 @@ func (p *usbPlugin) afterDelete(_ context.Context, raw json.RawMessage) (any, er
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.controllers, vm.name)
-	return nil, clearPreference(vm.preferencePath)
+	return nil, errors.Join(clearPreference(vm.preferencePath), p.deleteLocalSession(vm))
 }
 
 func (p *usbPlugin) localizedError(key string) error {

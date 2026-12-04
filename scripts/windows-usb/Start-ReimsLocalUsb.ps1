@@ -1,0 +1,320 @@
+#Requires -Version 7.0
+# SPDX-License-Identifier: Apache-2.0
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [Parameter(Mandatory)][string]$DataRoot,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')][string]$VMName,
+    [Parameter(Mandatory)][string]$Exporter,
+    [Parameter(Mandatory)][ValidatePattern('^[1-9][0-9]?-[1-9][0-9]?$')][string]$BusId,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{4}$')][string]$Vendor,
+    [ValidateRange(1, 65535)][int]$Port = 3240,
+    [string]$DotNetRoot,
+    [int]$ExpectedVmPid = 0,
+    [switch]$ManagedPlugin
+)
+
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath $DataRoot).Path
+$vmDir = Join-Path $root "data/reims-ctl/vms/$VMName"
+$qmpPath = Join-Path $vmDir 'qmp.sock'
+$pidFile = Join-Path $vmDir 'qemu.pid'
+$privateData = Join-Path $root 'plugins/data/reimscommunity.usb-passthrough'
+$null = New-Item -ItemType Directory -Path $privateData -Force
+$stateFile = Join-Path $privateData "local-$($VMName.ToLowerInvariant()).json"
+$releaseFile = Join-Path $privateData "local-$($VMName.ToLowerInvariant()).release"
+$pluginState = Join-Path $root 'plugins/state.json'
+$qmpScript = Join-Path $PSScriptRoot 'IPhoneQmp.ps1'
+$nonce = [guid]::NewGuid().ToString('N')
+$script:failure = $null
+$script:failureCode = ''
+$process = $null
+$boundByUs = $false
+$stoppedService = $false
+$routeAttempted = $false
+$vm = $null
+$mutex = $null
+$mutexHeld = $false
+$cleanupErrors = [Collections.Generic.List[string]]::new()
+$phase = 'starting'
+
+function Publish-LocalState {
+    $record = [ordered]@{
+        v = 1
+        nonce = $nonce
+        phase = $phase
+        code = $script:failureCode
+        message = if ($script:failure) { [string]$script:failure.Exception.Message } else { '' }
+        busid = $BusId
+        vendor = $Vendor.ToLowerInvariant()
+        port = $Port
+        pid = $PID
+        exporter_pid = if ($process -and !$process.HasExited) { $process.Id } else { 0 }
+        bound_by_us = $boundByUs
+        stopped_service = $stoppedService
+        cleanup_errors = @($cleanupErrors)
+        ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    }
+    $json = $record | ConvertTo-Json -Compress
+    $temp = Join-Path $privateData ('local-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($temp, $json)
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.File]::Move($temp, $stateFile, $true)
+                break
+            } catch [IO.IOException] {
+                if ($attempt -ge 4) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+    }
+}
+
+function Read-ReleaseRequest {
+    $item = Get-Item -LiteralPath $releaseFile -Force -ErrorAction SilentlyContinue
+    if (!$item -or $item.PSIsContainer -or $item.Length -gt 96 -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open($item.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+        if ($stream.Length -gt 96) { return $false }
+        $reader = [IO.BinaryReader]::new($stream, [Text.Encoding]::ASCII, $true)
+        try { $bytes = $reader.ReadBytes(97) }
+        finally { $reader.Dispose() }
+        if ($bytes.Length -gt 96) { return $false }
+        $request = [Text.Encoding]::ASCII.GetString($bytes).Trim()
+    } catch [IO.IOException] { return $false }
+    finally { if ($stream) { $stream.Dispose() } }
+    return $request -cmatch '^v1 ([0-9a-f]{32}) ([0-9a-f]{32}) release$' -and $Matches[1] -ceq $nonce
+}
+
+function Test-PluginEnabled {
+    if (!$ManagedPlugin) { return $true }
+    try {
+        $state = Get-Content -LiteralPath $pluginState -Raw | ConvertFrom-Json -AsHashtable
+        return $state['plugins']['reimscommunity.usb-passthrough']['enabled'] -eq $true
+    } catch {
+        # During plugin update or disabling the controller must release its device.
+        return $false
+    }
+}
+
+function Get-StockState {
+    $raw = (& $Exporter state | Out-String)
+    if ($LASTEXITCODE) { throw "The USB/IP exporter could not list local devices (exit $LASTEXITCODE)." }
+    return ($raw | ConvertFrom-Json)
+}
+
+function Get-DeviceRecord([object]$State) {
+    return @($State.Devices | Where-Object { $_.BusId -eq $BusId })
+}
+
+try {
+    Publish-LocalState
+    $isAdministrator = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (!$isAdministrator) {
+        $script:failureCode = 'permission'
+        throw 'Reims-Go must run as administrator to share a local USB device.'
+    }
+    $exporter = (Get-Item -LiteralPath $Exporter).FullName
+    if ([IO.Path]::GetExtension($exporter) -ne '.exe') { throw 'Provide the compiled USB/IP exporter executable.' }
+    if ($DotNetRoot) { $env:DOTNET_ROOT_X64 = (Resolve-Path -LiteralPath $DotNetRoot).Path }
+    if (!(Test-Path -LiteralPath $qmpPath) -or !(Test-Path -LiteralPath $pidFile)) {
+        $script:failureCode = 'vm'
+        throw 'Start the selected macOS VM in Reims-Go first.'
+    }
+    $vmPID = [int](Get-Content -LiteralPath $pidFile -Raw).Trim()
+    if ($ExpectedVmPid -and $vmPID -ne $ExpectedVmPid) {
+        $script:failureCode = 'vm'
+        throw 'The VM process changed before the controller was started.'
+    }
+    $vm = Get-Process -Id $vmPID
+    if ($vm.ProcessName -ne 'qemu-system-x86_64') {
+        $script:failureCode = 'vm'
+        throw 'The selected VM does not own the reported QEMU process.'
+    }
+    if ((& $qmpScript -Command supported -SocketPath $qmpPath) -ne 'true') {
+        $script:failureCode = 'runtime'
+        throw 'The running QEMU has no usb-ip device. Select a QBridge runtime.'
+    }
+    if (& $qmpScript -Command status -SocketPath $qmpPath | ConvertFrom-Json) {
+        $script:failureCode = 'route'
+        throw 'This VM already has a USB/IP route.'
+    }
+    if (!(Get-Service VBoxUSBMon -ErrorAction SilentlyContinue)) {
+        $script:failureCode = 'driver'
+        throw 'Install usbipd-win so Windows provides the VBoxUSB device driver.'
+    }
+
+    $mutex = [Threading.Mutex]::new($false, 'Global\ReimsGoLocalUsb')
+    try { $mutexHeld = $mutex.WaitOne(0) }
+    catch [Threading.AbandonedMutexException] { $mutexHeld = $true }
+    if (!$mutexHeld) {
+        $script:failureCode = 'busy'
+        throw 'Another local USB session is starting.'
+    }
+
+    $state = Get-StockState
+    if (@($state.Devices | Where-Object { $_.PersistedGuid -or $_.ClientIPAddress }).Count) {
+        $script:failureCode = 'service'
+        throw 'The Windows usbipd service is sharing a USB device. Release it first.'
+    }
+    $idleService = (Get-Service usbipd -ErrorAction SilentlyContinue).Status -eq 'Running'
+    if (!$idleService -and (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+        $script:failureCode = 'port'
+        throw "USB/IP port $Port is already in use. Release the iPhone session or choose another port."
+    }
+    $records = Get-DeviceRecord $state
+    if ($records.Count -ne 1) {
+        $script:failureCode = 'missing'
+        throw "USB bus $BusId is no longer connected."
+    }
+    $record = $records[0]
+    if ($record.ClientIPAddress) {
+        $script:failureCode = 'device'
+        throw "USB bus $BusId is attached to another client."
+    }
+    $identity = [regex]::Match([string]$record.InstanceId, 'VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})', 'IgnoreCase')
+    if (!$identity.Success -or $identity.Groups[1].Value.ToLowerInvariant() -ne $Vendor.ToLowerInvariant()) {
+        $script:failureCode = 'device'
+        throw "USB bus $BusId does not match vendor $Vendor."
+    }
+
+    if ($idleService) {
+        $latest = Get-StockState
+        if (@($latest.Devices | Where-Object { $_.PersistedGuid -or $_.ClientIPAddress }).Count) {
+            $script:failureCode = 'service'
+            throw 'The usbipd service started sharing a USB device.'
+        }
+        if ((Get-Service usbipd -ErrorAction SilentlyContinue).Status -eq 'Running') {
+            Stop-Service -Name usbipd -Force
+            $deadline = [datetime]::UtcNow.AddSeconds(8)
+            while ((Get-Service usbipd).Status -ne 'Stopped' -and [datetime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 200
+            }
+            if ((Get-Service usbipd).Status -ne 'Stopped') { throw 'The idle usbipd service did not stop.' }
+            $stoppedService = $true
+        }
+    }
+
+    if (!$record.PersistedGuid) {
+        $bindOutput = (& $exporter bind --busid $BusId | Out-String)
+        Write-Verbose $bindOutput
+        if ($LASTEXITCODE) {
+            $script:failureCode = 'bind'
+            throw "Windows could not share bus $BusId (exit $LASTEXITCODE)."
+        }
+        $boundByUs = $true
+    }
+
+    $exporterArgs = @('server', "usbipd:Port=$Port", 'usbipd:LoopbackOnly=true', 'Logging:LogLevel:Default=Warning')
+    $process = Start-Process -FilePath $exporter -ArgumentList $exporterArgs -WindowStyle Hidden -PassThru
+    $deadline = [datetime]::UtcNow.AddSeconds(12)
+    do {
+        if ($process.HasExited) {
+            $script:failureCode = 'export'
+            throw 'The local USB/IP exporter stopped during startup.'
+        }
+        if (@(Get-NetTCPConnection -OwningProcess $process.Id -State Listen -ErrorAction SilentlyContinue).Count) { break }
+        Start-Sleep -Milliseconds 250
+    } while ([datetime]::UtcNow -lt $deadline)
+    $listeners = @(Get-NetTCPConnection -OwningProcess $process.Id -State Listen -ErrorAction SilentlyContinue)
+    if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or $listeners[0].LocalPort -ne $Port) {
+        $script:failureCode = 'export'
+        throw 'The exporter is not confined to the intended loopback port.'
+    }
+    Write-Host "Prepared bus $BusId for USB/IP port $Port."
+    $phase = 'connecting'
+    Publish-LocalState
+    $routeAttempted = $true
+    try {
+        $route = & $qmpScript -Command attach -SocketPath $qmpPath -Port $Port -Bus $BusId -Vendor ('0x' + $Vendor.ToLowerInvariant()) | ConvertFrom-Json
+    } catch {
+        $script:failureCode = 'attach'
+        throw "QEMU could not attach bus ${BusId}. $($_.Exception.Message)"
+    }
+
+    $lastPublished = ''
+    $attachedSeen = $false
+    $nextStatus = [datetime]::MinValue
+    while (!$process.HasExited -and !$vm.HasExited -and !(Read-ReleaseRequest) -and (Test-PluginEnabled)) {
+        if ([datetime]::UtcNow -ge $nextStatus) {
+            $nextStatus = [datetime]::UtcNow.AddSeconds(1)
+            try {
+                $live = & $qmpScript -Command status -SocketPath $qmpPath | ConvertFrom-Json
+                if (!$live -or $live.'tcp-port' -ne $Port -or $live.busid -ne $BusId) {
+                    Write-Verbose 'The USB route is gone.'
+                    break
+                }
+                if ($live.attached) {
+                    $attachedSeen = $true
+                    if ($phase -ne 'connected') {
+                        $phase = 'connected'
+                        Write-Host "Bus $BusId is attached to the VM."
+                    }
+                } elseif ($attachedSeen) {
+                    $phase = 'waiting'
+                } elseif ($phase -ne 'waiting') {
+                    $phase = 'waiting'
+                }
+            } catch {
+                Write-Verbose 'The monitor did not respond to this status poll.'
+            }
+            if ($phase -ne $lastPublished) {
+                Publish-LocalState
+                $lastPublished = $phase
+            }
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    if ($process.HasExited -and !$vm.HasExited) {
+        $script:failureCode = 'export'
+        throw "The local USB/IP exporter exited ($($process.ExitCode))."
+    }
+} catch {
+    $script:failure = $_
+    if (!$script:failureCode) { $script:failureCode = 'error' }
+} finally {
+    if ($routeAttempted -and $vm -and !$vm.HasExited) {
+        for ($attempt = 0; $attempt -lt 2; $attempt++) {
+            try {
+                $null = & $qmpScript -Command detach -SocketPath $qmpPath -Port $Port -Bus $BusId
+                break
+            } catch {
+                if ($attempt -eq 1) { $cleanupErrors.Add('QMP device removal: ' + $_.Exception.Message) }
+                Start-Sleep -Milliseconds 300
+            }
+        }
+    }
+    if ($process -and !$process.HasExited) {
+        try {
+            $process.Kill()
+            if (!$process.WaitForExit(4500)) { throw 'Timed out.' }
+        } catch { $cleanupErrors.Add('Exporter shutdown: ' + $_.Exception.Message) }
+    }
+    if ($boundByUs) {
+        # Removing the share also restores the default driver on the USB device.
+        Start-Sleep -Milliseconds 800
+        try {
+            $unbindOutput = (& $exporter unbind --busid $BusId | Out-String)
+            Write-Verbose $unbindOutput
+            if ($LASTEXITCODE) { $cleanupErrors.Add("USB share removal: exit $LASTEXITCODE") }
+        } catch { $cleanupErrors.Add('USB share removal: ' + $_.Exception.Message) }
+    }
+    if ($stoppedService) {
+        try {
+            Start-Service -Name usbipd
+            Write-Host "Windows usbipd service: $((Get-Service usbipd).Status)."
+        } catch { $cleanupErrors.Add('usbipd service restore: ' + $_.Exception.Message) }
+    }
+    if (Test-Path -LiteralPath $releaseFile) { Remove-Item -LiteralPath $releaseFile -Force -ErrorAction SilentlyContinue }
+    if ($mutexHeld -and $mutex) { try { $mutex.ReleaseMutex() } catch { Write-Verbose $_ } }
+    if ($mutex) { $mutex.Dispose() }
+    $phase = if ($script:failure) { 'error' } else { 'closed' }
+    try { Publish-LocalState } catch { Write-Warning "Could not publish the final USB state: $($_.Exception.Message)" }
+    if ($script:failure) {
+        Write-Error -Message $script:failure.Exception.Message -ErrorId ('ReimsLocalUsb' + $script:failureCode)
+    }
+}

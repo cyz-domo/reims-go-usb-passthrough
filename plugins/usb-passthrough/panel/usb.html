@@ -11,6 +11,7 @@
   label > span { font-weight: 600; }
   .vm { flex: 1 1 170px; }
   .device { margin: 10px 0 12px; }
+  .actions + .device { margin-top: 0; }
   input, select, button { height: 32px; min-width: 0; border: 1px solid var(--border, #c6cad4); border-radius: 6px; padding: 0 8px; background: var(--surface-0, #fff); color: inherit; font: inherit; }
   input { width: 76px; }
   select { width: 100%; }
@@ -49,9 +50,18 @@
     <button id="save" data-text="ui.save" disabled>Connect at VM start</button>
     <button id="forget" data-text="ui.forget" disabled>Clear automatic connection</button>
   </div>
+  <label class="device">
+    <span data-text="ui.localDevice">Local USB device</span>
+    <select id="local-device" disabled></select>
+  </label>
+  <div class="actions">
+    <button id="local-scan" data-text="ui.scan" disabled>Scan local devices</button>
+    <button id="local-start" class="primary" data-text="ui.localStart" disabled>Share and connect</button>
+  </div>
   <dl aria-live="polite">
     <dt data-text="ui.windows">Windows</dt><dd id="export-status">—</dd>
     <dt data-text="ui.qemu">QEMU</dt><dd id="route-status">—</dd>
+    <dt data-text="ui.localState">Local device</dt><dd id="local-status">—</dd>
     <dt data-text="ui.startup">VM start</dt><dd id="saved-status">—</dd>
   </dl>
   <p id="feedback" class="feedback" role="status"></p>
@@ -65,6 +75,9 @@
   const vm = document.getElementById('vm');
   const port = document.getElementById('port');
   const device = document.getElementById('device');
+  const localDevice = document.getElementById('local-device');
+  const localScan = document.getElementById('local-scan');
+  const localStart = document.getElementById('local-start');
   const refresh = document.getElementById('refresh');
   const attach = document.getElementById('attach');
   const detach = document.getElementById('detach');
@@ -72,6 +85,7 @@
   const forget = document.getElementById('forget');
   const exportStatus = document.getElementById('export-status');
   const routeStatus = document.getElementById('route-status');
+  const localStatus = document.getElementById('local-status');
   const savedStatus = document.getElementById('saved-status');
   const feedback = document.getElementById('feedback');
   const pending = new Map();
@@ -80,7 +94,9 @@
   let busy = false;
   let status = null;
   let devices = null;
+  let locals = null;
   let scanError = '';
+  let localError = '';
   let stateError = '';
   let sequence = 0;
 
@@ -116,9 +132,23 @@
     return found.bus_id + '/' + found.vendor;
   }
 
+  function localPhaseText(local) {
+    switch (local.phase) {
+      case 'starting': return tr('ui.localStarting', 'Preparing the local exporter...');
+      case 'connecting': return tr('ui.localConnecting', 'Connecting bus {bus}...', { bus: local.busid });
+      case 'connected': return tr('ui.localConnected', 'Bus {bus} is connected to the VM. Windows releases the device only when the session is released.', { bus: local.busid });
+      case 'waiting': return tr('ui.localWaiting', 'Bus {bus} is configured. The VM is waiting for the device.', { bus: local.busid });
+      case 'closed': return tr('ui.localClosed', 'The local USB session ended.');
+      case 'error': return tr('ui.localError', 'The local USB session failed: {message}', { message: local.message || local.code || tr('ui.failed', 'Operation failed.') });
+      default: return local.phase;
+    }
+  }
+
   function render() {
     const route = status?.route;
     const saved = status?.saved;
+    const local = status?.local;
+    const localActive = local && !['closed', 'error'].includes(local.phase);
     if (scanError) exportStatus.textContent = scanError;
     else if (devices?.length) {
       exportStatus.textContent = tr('ui.exported', '{count} exported device(s).', { count: devices.length });
@@ -139,15 +169,24 @@
     } else if (status) routeStatus.textContent = tr('ui.disconnected', 'No device connected.');
     else routeStatus.textContent = '—';
 
+    if (localError) localStatus.textContent = localError;
+    else if (!local) localStatus.textContent = '—';
+    else if (!local.running && !['closed', 'error'].includes(local.phase)) {
+      localStatus.textContent = tr('ui.localStopped', 'The local USB controller stopped unexpectedly. Release and retry.');
+    } else localStatus.textContent = localPhaseText(local);
+
     savedStatus.textContent = saved
       ? tr('ui.saved', 'Automatic connection on port {bus} (USB/IP {port}).', { bus: saved.bus_id, port: saved.tcp_port })
       : tr('ui.manual', 'Manual connection.');
     vm.disabled = busy || vm.options.length < 2;
     port.disabled = busy;
     device.disabled = busy || !devices?.length;
+    localDevice.disabled = busy || !locals?.length;
     refresh.disabled = busy;
+    localScan.disabled = busy || !vm.value;
+    localStart.disabled = busy || !vm.value || !localDevice.value || !!route || !!localActive || status?.runtime !== 'ready';
     attach.disabled = busy || !vm.value || !device.value || !!route || status?.runtime !== 'ready';
-    detach.disabled = busy || !route;
+    detach.disabled = busy || (!route && !localActive);
     save.disabled = busy || !vm.value || !device.value || (status?.runtime === 'unsupported');
     forget.disabled = busy || !vm.value || (!saved && !stateError);
   }
@@ -178,6 +217,29 @@
     options(device, tr('ui.selectDevice', 'Select a device'), entries);
   }
 
+  async function scanLocalDevices() {
+    localError = '';
+    if (!vm.value) {
+      locals = null;
+      options(localDevice, tr('ui.selectLocal', 'Select a local device'), []);
+      return;
+    }
+    try {
+      locals = await invoke('local-devices', { vm: vm.value });
+    } catch (err) {
+      locals = null;
+      localError = err.message;
+    }
+    const entries = (locals || []).map((found) => {
+      const suffix = found.attached ? tr('ui.attachedShort', 'attached')
+        : found.shared ? tr('ui.sharedShort', 'shared') : '';
+      const description = found.description || tr('ui.unknownDevice', 'USB device');
+      const id = (found.vendor || '?') + ':' + (found.product || '?');
+      return [deviceKey(found), found.bus_id + '  ·  ' + description + ' (' + id + ')' + (suffix ? '  ·  ' + suffix : '')];
+    });
+    options(localDevice, tr('ui.selectLocal', 'Select a local device'), entries);
+  }
+
   async function run(task) {
     if (busy) return;
     busy = true;
@@ -194,7 +256,10 @@
   }
 
   function update() {
-    return run(() => Promise.all([loadVMs(), scanDevices()]));
+    return run(async () => {
+      await loadVMs();
+      await Promise.all([scanDevices(), scanLocalDevices()]);
+    });
   }
 
   async function loadVMs() {
@@ -219,13 +284,42 @@
       } finally {
         await readStatus();
       }
-      if (command === 'detach') await scanDevices();
+      if (command === 'detach') {
+        await scanDevices();
+        const selectedVM = vm.value;
+        setTimeout(() => {
+          if (vm.value === selectedVM) void run(scanLocalDevices);
+        }, 1500);
+      }
       if (command === 'attach' && status?.route && !status.route.attached) {
         const selectedVM = vm.value;
         setTimeout(() => {
           if (vm.value === selectedVM) void run(readStatus);
         }, 1500);
       }
+    });
+  }
+
+  function startLocal() {
+    return run(async () => {
+      const found = locals?.find((item) => deviceKey(item) === localDevice.value);
+      if (!found) throw new Error(tr('ui.selectLocal', 'Select a local device.'));
+      try {
+        await invoke('local-start', {
+          vm: vm.value, port: port.value, bus_id: found.bus_id, vendor: found.vendor,
+        });
+        feedback.textContent = tr('ui.localStarted', 'The local USB session started.');
+      } finally {
+        await readStatus();
+      }
+      const selectedVM = vm.value;
+      setTimeout(() => {
+        if (vm.value !== selectedVM) return;
+        void run(async () => {
+          await readStatus();
+          await scanLocalDevices();
+        });
+      }, 1800);
     });
   }
 
@@ -266,9 +360,15 @@
       feedback.textContent = tr('ui.authorOpenFailed', 'Could not open the author homepage.') + ' ' + error.message;
     }
   });
-  vm.addEventListener('change', () => run(readStatus));
+  vm.addEventListener('change', () => run(async () => {
+    await readStatus();
+    await scanLocalDevices();
+  }));
   port.addEventListener('change', () => run(scanDevices));
   device.addEventListener('change', render);
+  localDevice.addEventListener('change', render);
+  localScan.addEventListener('click', () => run(scanLocalDevices));
+  localStart.addEventListener('click', startLocal);
   for (const button of [attach, detach, save, forget]) {
     button.addEventListener('click', () => act(button.id));
   }
