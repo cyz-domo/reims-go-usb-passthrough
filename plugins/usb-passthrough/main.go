@@ -92,7 +92,7 @@ func (p *usbPlugin) runCommand(ctx context.Context, raw json.RawMessage) (any, e
 	defer p.mu.Unlock()
 	switch req.Command {
 	case "guest-start":
-		return p.startGuestController(ctx, vm, 0)
+		return p.startGuestController(ctx, vm, 0, true)
 	case "status":
 		return p.status(ctx, vm)
 	case "local-devices":
@@ -307,7 +307,7 @@ func (p *usbPlugin) afterStart(ctx context.Context, raw json.RawMessage) (any, e
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, controllerErr := p.startGuestController(ctx, vm, event.PID)
+	_, controllerErr := p.startGuestController(ctx, vm, event.PID, false)
 	opts, err := readPreference(vm.preferencePath)
 	if err != nil || opts == nil {
 		return nil, errors.Join(err, controllerErr)
