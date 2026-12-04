@@ -101,10 +101,39 @@ function Test-PluginEnabled {
     }
 }
 
+function Invoke-Exporter {
+    param([string[]]$Arguments = @(), [switch]$AllowFailure)
+    $start = [Diagnostics.ProcessStartInfo]::new($Exporter)
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    # The exporter prints UTF-8 JSON. Without an explicit encoding PowerShell
+    # decodes native output with the OEM code page and breaks non-ASCII names.
+    $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $process.StandardError.ReadToEnd()
+        if (!$process.WaitForExit(20000)) { throw 'The USB/IP exporter did not respond.' }
+        $code = $process.ExitCode
+    } finally { $process.Dispose() }
+    if ($code -ne 0 -and !$AllowFailure) {
+        $detail = if ($stderr.Trim()) { $stderr.Trim() } else { "exit $code" }
+        throw "The USB/IP exporter failed: $detail"
+    }
+    [pscustomobject]@{ ExitCode = $code; Output = $stdout; Error = $stderr }
+}
+
 function Get-StockState {
-    $raw = (& $Exporter state | Out-String)
-    if ($LASTEXITCODE) { throw "The USB/IP exporter could not list local devices (exit $LASTEXITCODE)." }
-    return ($raw | ConvertFrom-Json)
+    try { $result = Invoke-Exporter -Arguments @('state') }
+    catch {
+        $script:failureCode = 'export'
+        throw "The USB/IP exporter could not list local devices. $($_.Exception.Message)"
+    }
+    return ($result.Output | ConvertFrom-Json)
 }
 
 function Get-DeviceRecord([object]$State) {
@@ -200,13 +229,14 @@ try {
     }
 
     if (!$record.PersistedGuid) {
-        $bindOutput = (& $exporter bind --busid $BusId | Out-String)
-        Write-Verbose $bindOutput
-        if ($LASTEXITCODE) {
+        try {
+            $bind = Invoke-Exporter -Arguments @('bind', '--busid', $BusId)
+            Write-Verbose $bind.Output
+            $boundByUs = $true
+        } catch {
             $script:failureCode = 'bind'
-            throw "Windows could not share bus $BusId (exit $LASTEXITCODE)."
+            throw "Windows could not share bus ${BusId}. $($_.Exception.Message)"
         }
-        $boundByUs = $true
     }
 
     $exporterArgs = @('server', "usbipd:Port=$Port", 'usbipd:LoopbackOnly=true', 'Logging:LogLevel:Default=Warning')
@@ -298,9 +328,8 @@ try {
         # Removing the share also restores the default driver on the USB device.
         Start-Sleep -Milliseconds 800
         try {
-            $unbindOutput = (& $exporter unbind --busid $BusId | Out-String)
-            Write-Verbose $unbindOutput
-            if ($LASTEXITCODE) { $cleanupErrors.Add("USB share removal: exit $LASTEXITCODE") }
+            $unbind = Invoke-Exporter -Arguments @('unbind', '--busid', $BusId)
+            Write-Verbose $unbind.Output
         } catch { $cleanupErrors.Add('USB share removal: ' + $_.Exception.Message) }
     }
     if ($stoppedService) {

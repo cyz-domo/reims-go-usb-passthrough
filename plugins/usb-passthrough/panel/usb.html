@@ -255,10 +255,20 @@
     }
   }
 
-  function update() {
+  function update(manual) {
     return run(async () => {
       await loadVMs();
-      await Promise.all([scanDevices(), scanLocalDevices()]);
+      const localActive = status?.local && !['closed', 'error'].includes(status.local.phase);
+      if (manual || status?.route || localActive) {
+        await Promise.all([scanDevices(), scanLocalDevices()]);
+      } else {
+        // No exporter runs until a session starts; scanning it would only
+        // report a refused connection as an error.
+        devices = null;
+        scanError = '';
+        options(device, tr('ui.selectDevice', 'Select a device'), []);
+        await scanLocalDevices();
+      }
     });
   }
 
@@ -317,7 +327,7 @@
         if (vm.value !== selectedVM) return;
         void run(async () => {
           await readStatus();
-          await scanLocalDevices();
+          await Promise.all([scanDevices(), scanLocalDevices()]);
         });
       }, 1800);
     });
@@ -351,7 +361,7 @@
     }
   });
 
-  refresh.addEventListener('click', update);
+  refresh.addEventListener('click', () => update(true));
   document.getElementById('author-homepage').addEventListener('click', async (event) => {
     event.preventDefault();
     try {
