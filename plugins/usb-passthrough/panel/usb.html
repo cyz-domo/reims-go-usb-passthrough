@@ -104,20 +104,22 @@
     return (messages[key] || fallback).replace(/\{(\w+)\}/g, (part, name) => values[name] ?? part);
   }
 
-  function rpc(method, params) {
+  function rpc(method, params, timeout = 35000) {
     const id = String(++sequence);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(tr('ui.timeout', 'Reims-Go did not respond.')));
-      }, 35000);
+      }, timeout);
       pending.set(id, { resolve, reject, timer });
       parent.postMessage({ type: 'reims:rpc', method, params, id }, '*');
     });
   }
 
   function invoke(command, args) {
-    return rpc('command.invoke', { command, args });
+    // local-start can spend tens of seconds binding and importing a device
+    // before the controller reports its first phase.
+    return rpc('command.invoke', { command, args }, 100000);
   }
 
   function options(select, placeholder, entries) {
